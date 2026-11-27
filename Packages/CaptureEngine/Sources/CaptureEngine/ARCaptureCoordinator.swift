@@ -97,7 +97,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     }
 
     @MainActor
-    public func attach(to arView: ARView) {
+    public func attachARView(_ arView: ARView) {
         self.attachedARView = arView
         arView.session = session
         arView.automaticallyConfigureSession = false
@@ -146,11 +146,15 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         sharedFrustumMaterial = mat
     }
 
-    public func startSession(project: TerrainProject, store: any ProjectStore) {
-        let newWriter = DiskWriterActor(projectStore: store, startingIndex: project.frameCount + 1)
+    public func startSession(
+        project: TerrainProject,
+        projectStore: any ProjectStore,
+        existingFrameCount: Int = 0
+    ) {
+        let newWriter = DiskWriterActor(projectStore: projectStore, startingIndex: max(project.frameCount, existingFrameCount) + 1)
         withState {
             self.activeProject = project
-            self.projectStore = store
+            self.projectStore = projectStore
             self.writer = newWriter
             self.lastCapturedTransform = nil
             self.lastCaptureTime = .distantPast
