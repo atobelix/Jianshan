@@ -17,7 +17,10 @@ let package = Package(
         .target(
             name: "GeodesyEngine",
             dependencies: ["JianshanDomain"],
-            path: "Sources/GeodesyEngine"
+            path: "Sources/GeodesyEngine",
+            cSettings: [
+                .define("ACCELERATE_NEW_LAPACK")
+            ]
         )
     ]
 )

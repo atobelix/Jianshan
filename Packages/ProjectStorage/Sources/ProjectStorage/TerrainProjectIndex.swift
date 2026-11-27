@@ -39,7 +39,7 @@ public struct ProjectIndexSynchronizer {
 
     public func sync(projects: [TerrainProject], into context: ModelContext) {
         let existing = (try? context.fetch(FetchDescriptor<TerrainProjectIndex>())) ?? []
-        var byID = Dictionary(uniqueKeysWithValues: existing.map { ($0.projectID, $0) })
+        let byID = Dictionary(uniqueKeysWithValues: existing.map { ($0.projectID, $0) })
         let activeIDs = Set(projects.map(\.id))
 
         for project in projects {

@@ -151,17 +151,17 @@ public struct UmeyamaSolver: Sendable {
         }
         var jobu: Int8 = 65 // 'A'
         var jobvt: Int8 = 65 // 'A'
-        var m: __CLPK_integer = 3
-        var n: __CLPK_integer = 3
-        var lda: __CLPK_integer = 3
+        var m: __LAPACK_int = 3
+        var n: __LAPACK_int = 3
+        var lda: __LAPACK_int = 3
         var s = [Double](repeating: 0.0, count: 3)
         var uCol = [Double](repeating: 0.0, count: 9)
-        var ldu: __CLPK_integer = 3
+        var ldu: __LAPACK_int = 3
         var vtCol = [Double](repeating: 0.0, count: 9)
-        var ldvt: __CLPK_integer = 3
-        var lwork: __CLPK_integer = 64
+        var ldvt: __LAPACK_int = 3
+        var lwork: __LAPACK_int = 64
         var work = [Double](repeating: 0.0, count: Int(lwork))
-        var info: __CLPK_integer = 0
+        var info: __LAPACK_int = 0
 
         dgesvd_(&jobu, &jobvt, &m, &n, &a, &lda, &s, &uCol, &ldu, &vtCol, &ldvt, &work, &lwork, &info)
         guard info == 0 else {

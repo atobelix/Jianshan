@@ -298,11 +298,38 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         let color: UIColor = healthyOverlap
             ? UIColor(red: 0.18, green: 0.85, blue: 0.55, alpha: 0.72)
             : UIColor(red: 0.96, green: 0.78, blue: 0.18, alpha: 0.80)
-        let mesh = MeshResource.generateCone(height: 0.08, radius: 0.035)
+        let mesh = Self.makeCameraFrustumMesh()
         let mat = UnlitMaterial(color: color)
         let cone = ModelEntity(mesh: mesh, materials: [mat])
         cone.transform = Transform(matrix: transform)
         frustumContainer.addChild(cone)
+    }
+
+    @MainActor
+    private static func makeCameraFrustumMesh() -> MeshResource {
+        // 4-sided camera frustum pyramid (apex at camera center, opening along -Z) compatible with iOS 17+
+        let w: Float = 0.042
+        let h: Float = 0.028
+        let d: Float = -0.075
+        let positions: [SIMD3<Float>] = [
+            SIMD3<Float>(0, 0, 0),
+            SIMD3<Float>(-w,  h, d),
+            SIMD3<Float>( w,  h, d),
+            SIMD3<Float>( w, -h, d),
+            SIMD3<Float>(-w, -h, d)
+        ]
+        let indices: [UInt32] = [
+            0, 1, 2,
+            0, 2, 3,
+            0, 3, 4,
+            0, 4, 1,
+            1, 4, 3,
+            1, 3, 2
+        ]
+        var desc = MeshDescriptor(name: "CameraFrustum")
+        desc.positions = MeshBuffers.Positions(positions)
+        desc.primitives = .triangles(indices)
+        return (try? MeshResource.generate(from: [desc])) ?? MeshResource.generateBox(size: 0.04)
     }
 
     @MainActor
