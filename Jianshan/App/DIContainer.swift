@@ -14,8 +14,8 @@ public final class DIContainer {
     public let meshIO = TerrainMeshIO()
     public let indexSynchronizer = ProjectIndexSynchronizer()
 
-    public init(configuration: AppConfiguration = AppConfiguration()) {
-        self.configuration = configuration
+    public init(configuration: AppConfiguration? = nil) {
+        self.configuration = configuration ?? AppConfiguration()
         self.projectStore = TerrainProjectBundleStore()
 
         let geoidURL = Bundle.main.url(forResource: "egm2008_sample", withExtension: "json")
