@@ -23,12 +23,24 @@ jobs:
       - name: Generate Xcode Project
         run: xcodegen generate
 
+      - name: Resolve iOS Simulator
+        run: |
+          SIM_ID=""
+          for attempt in 1 2 3 4 5; do
+            SIM_ID=$(xcrun simctl list devices available -j | python3 -c "import sys,json; data=json.load(sys.stdin)['devices']; devs=[d for k,v in data.items() if 'iOS' in k for d in v if d.get('isAvailable') and 'iPhone' in d.get('name','')]; pref=[d for d in devs if '16 Pro' in d['name']]; pick=(pref or devs); print(pick[0]['udid'] if pick else '')")
+            if [ -n "$SIM_ID" ]; then break; fi
+            sleep 5
+          done
+          echo "Selected Simulator UDID: $SIM_ID"
+          test -n "$SIM_ID"
+          echo "SIM_ID=$SIM_ID" >> "$GITHUB_ENV"
+
       - name: Build for iOS Simulator
         run: |
           xcodebuild build \
             -project Jianshan.xcodeproj \
             -scheme Jianshan \
-            -destination 'platform=iOS Simulator,name=iPhone 16 Pro' \
+            -destination "platform=iOS Simulator,id=${SIM_ID}" \
             CODE_SIGNING_ALLOWED=NO
 
       - name: Run Unit Tests
@@ -36,5 +48,5 @@ jobs:
           xcodebuild test \
             -project Jianshan.xcodeproj \
             -scheme Jianshan \
-            -destination 'platform=iOS Simulator,name=iPhone 16 Pro' \
+            -destination "platform=iOS Simulator,id=${SIM_ID}" \
             CODE_SIGNING_ALLOWED=NO
