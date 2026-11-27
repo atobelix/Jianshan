@@ -114,12 +114,11 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
                 config.featureSensitivity = .high
 
                 let session = try PhotogrammetrySession(input: inputFramesDirectory, configuration: config)
-                let detail: PhotogrammetrySession.Request.Detail
-                switch quality {
-                case .preview: detail = .reduced
-                case .standard: detail = .medium
-                case .high: detail = .full
-                }
+                // iOS 只暴露 `.reduced` 一档；`.preview/.medium/.full/.raw` 是 macOS 专属，
+                // 在 iOS SDK 中不存在（写 .medium/.full 会直接编译失败）。
+                // Apple 文档：On iOS, only one detail level – .reduced – is currently supported.
+                // 三档质量差异由稀疏点云回退路径的网格分辨率体现。
+                let detail: PhotogrammetrySession.Request.Detail = .reduced
 
                 try session.process(requests: [.modelFile(url: outputModelURL, detail: detail)])
 
