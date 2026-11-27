@@ -71,12 +71,16 @@ public final class FeaturePointTracker: @unchecked Sendable {
             yWidth = CVPixelBufferGetWidthOfPlane(buffer, 0)
             yHeight = CVPixelBufferGetHeightOfPlane(buffer, 0)
             yRowBytes = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
-            yBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 0)?.assumingMemoryBound(to: UInt8.self)
+            if let rawY = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) {
+                yBase = UnsafePointer(rawY.assumingMemoryBound(to: UInt8.self))
+            }
 
             cbcrWidth = CVPixelBufferGetWidthOfPlane(buffer, 1)
             cbcrHeight = CVPixelBufferGetHeightOfPlane(buffer, 1)
             cbcrRowBytes = CVPixelBufferGetBytesPerRowOfPlane(buffer, 1)
-            cbcrBase = CVPixelBufferGetBaseAddressOfPlane(buffer, 1)?.assumingMemoryBound(to: UInt8.self)
+            if let rawCbCr = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) {
+                cbcrBase = UnsafePointer(rawCbCr.assumingMemoryBound(to: UInt8.self))
+            }
         }
         defer {
             if let buffer = pixelBuffer, yBase != nil {
