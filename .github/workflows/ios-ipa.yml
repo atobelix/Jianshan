@@ -1,0 +1,80 @@
+name: Build Unsigned IPA
+
+# 产出可在 Windows / 任意平台侧载的未签名 IPA：
+#   下载 artifact -> 用 Sideloadly / AltStore 以你自己的 Apple ID 重签安装。
+# 之所以不在云端直接签名：免费 Apple ID 的证书与描述文件绑定设备 UDID，
+# 必须在侧载工具里现场生成，云端无法预置。
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unsigned-ipa:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Archive (device build, signing disabled)
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project Jianshan.xcodeproj \
+            -scheme Jianshan \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Jianshan.xcarchive" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_ENTITLEMENTS="" \
+            2>&1 | tee "$RUNNER_TEMP/archive.log"
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/Jianshan.xcarchive/Products/Applications/Jianshan.app"
+          test -d "$APP" || { echo "::error::archive did not produce Jianshan.app"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          cd "$RUNNER_TEMP/ipa"
+          zip -qry -X Jianshan-unsigned.ipa Payload
+          ls -lh Jianshan-unsigned.ipa
+          shasum -a 256 Jianshan-unsigned.ipa
+
+      - name: Show bundle identity
+        run: |
+          APP="$RUNNER_TEMP/Jianshan.xcarchive/Products/Applications/Jianshan.app"
+          echo "CFBundleIdentifier: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+          echo "MinimumOSVersion:   $(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")"
+          echo "architectures:      $(lipo -archs "$APP/Jianshan")"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Jianshan-unsigned-ipa
+          path: ${{ runner.temp }}/ipa/Jianshan-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload archive log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-log
+          path: ${{ runner.temp }}/archive.log
+          if-no-files-found: ignore
