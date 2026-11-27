@@ -217,7 +217,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
 
             var desc = MeshDescriptor(name: "ScanPatch")
             desc.positions = MeshBuffers.Positions([p0, p1, p2])
-            desc.primitives = .triangles([0, 1, 2])
+            desc.primitives = .triangles([0, 1, 2, 0, 2, 1])
             if let mesh = try? MeshResource.generate(from: [desc]) {
                 let c = pts[0].color
                 var mat = UnlitMaterial(color: UIColor(
@@ -227,7 +227,6 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
                     alpha: 0.42
                 ))
                 mat.blending = .transparent(opacity: 0.42)
-                mat.faceCulling = .none
                 let entity = ModelEntity(mesh: mesh, materials: [mat])
                 scannedPatchContainer.addChild(entity)
             }
@@ -247,14 +246,13 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             SIMD3<Float>( w, -h, d),
             SIMD3<Float>(-w, -h, d)
         ]
-        let indices: [UInt32] = [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1]
+        let indices: [UInt32] = [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1, 0, 2, 1, 0, 3, 2, 0, 4, 3, 0, 1, 4]
         var desc = MeshDescriptor(name: "SubtleFrustum")
         desc.positions = MeshBuffers.Positions(positions)
         desc.primitives = .triangles(indices)
         guard let mesh = try? MeshResource.generate(from: [desc]) else { return }
         var mat = UnlitMaterial(color: UIColor(red: 0.25, green: 0.85, blue: 0.78, alpha: 0.26))
         mat.blending = .transparent(opacity: 0.26)
-        mat.faceCulling = .none
         let cone = ModelEntity(mesh: mesh, materials: [mat])
         cone.transform = Transform(matrix: transform)
         frustumContainer.addChild(cone)

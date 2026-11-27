@@ -254,7 +254,6 @@ public final class TerrainSceneController {
         if let tex = makeRGBTexture(colors: atlasColors, width: atlasSide, height: atlasSide) {
             var mat = UnlitMaterial()
             mat.color = .init(texture: .init(tex))
-            mat.faceCulling = .none
             self.realColorMaterial = mat
         }
 
