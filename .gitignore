@@ -25,3 +25,6 @@ DerivedData/
 # Local secrets
 *.p12
 *.mobileprovision
+
+# Local upload & packaging notes
+上传流程.md
