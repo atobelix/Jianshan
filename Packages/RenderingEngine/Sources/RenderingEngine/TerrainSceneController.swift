@@ -102,11 +102,25 @@ public final class TerrainSceneController {
         }
 
         guard let mesh = parsedMesh, !mesh.vertices.isEmpty else { return }
-        updatePreviewMesh(mesh, resetCameraFit: true)
+        let dir = url.deletingLastPathComponent()
+        let texURL = dir.appendingPathComponent("model_texture.png")
+        let uvURL = dir.appendingPathComponent("model_uv.bin")
+        let hasBakedTex = FileManager.default.fileExists(atPath: texURL.path) && FileManager.default.fileExists(atPath: uvURL.path)
+        updatePreviewMesh(
+            mesh,
+            resetCameraFit: true,
+            bakedTextureURL: hasBakedTex ? texURL : nil,
+            bakedUVURL: hasBakedTex ? uvURL : nil
+        )
     }
 
     /// Replaces the displayed 3D space mesh or batched surfel cloud immediately.
-    public func updatePreviewMesh(_ mesh: TerrainMesh, resetCameraFit: Bool = false) {
+    public func updatePreviewMesh(
+        _ mesh: TerrainMesh,
+        resetCameraFit: Bool = false,
+        bakedTextureURL: URL? = nil,
+        bakedUVURL: URL? = nil
+    ) {
         terrainEntity?.removeFromParent()
         self.loadedMesh = mesh
         self.realColorMaterial = nil
@@ -118,7 +132,7 @@ public final class TerrainSceneController {
 
         let entity: ModelEntity?
         if !mesh.triangles.isEmpty {
-            entity = makeArbitrary3DMeshEntity(from: mesh)
+            entity = makeArbitrary3DMeshEntity(from: mesh, bakedTextureURL: bakedTextureURL, bakedUVURL: bakedUVURL)
         } else {
             entity = makeBatchedSurfelCloudEntity(from: mesh)
         }
@@ -140,53 +154,64 @@ public final class TerrainSceneController {
         applyCameraTransform()
     }
 
-    /// Renders arbitrary 3D triangle meshes (Surface Nets / TSDF / Heightfield) with sharp per-triangle
-    /// packed RGB texture atlas in 1 single draw call.
-    private func makeArbitrary3DMeshEntity(from mesh: TerrainMesh) -> ModelEntity? {
+    /// Renders arbitrary 3D triangle meshes with high-res multi-view baked photo UV texture when available,
+    /// falling back to a packed per-triangle RGB texture atlas during live previews.
+    private func makeArbitrary3DMeshEntity(
+        from mesh: TerrainMesh,
+        bakedTextureURL: URL? = nil,
+        bakedUVURL: URL? = nil
+    ) -> ModelEntity? {
         let triCount = mesh.triangles.count
         guard triCount > 0 else { return nil }
         let hasRGB = mesh.hasRGBColors
 
-        // Unroll vertices per triangle so every triangle maps cleanly to its own packed RGB texel
+        var bakedUVs: [Float]?
+        var bakedTexResource: TextureResource?
+        if let texURL = bakedTextureURL, let uvURL = bakedUVURL,
+           let uvData = try? Data(contentsOf: uvURL),
+           uvData.count == triCount * 6 * MemoryLayout<Float>.stride,
+           let tex = try? TextureResource.load(contentsOf: texURL) {
+            bakedUVs = uvData.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+            bakedTexResource = tex
+        }
+
         var positions: [SIMD3<Float>] = []
         var uvs: [SIMD2<Float>] = []
         var indices: [UInt32] = []
         positions.reserveCapacity(triCount * 3)
         uvs.reserveCapacity(triCount * 3)
-        indices.reserveCapacity(triCount * 3)
+        indices.reserveCapacity(triCount * 6)
 
-        let atlasSide = max(2, Int(ceil(sqrt(Double(triCount)))))
-        var atlasColors = [[UInt8]](repeating: [150, 154, 150], count: atlasSide * atlasSide)
+        let useBaked = (bakedUVs != nil && bakedTexResource != nil)
+        let atlasSide = useBaked ? 2 : max(2, Int(ceil(sqrt(Double(triCount)))))
+        var atlasColors = useBaked ? [] : [[UInt8]](repeating: [150, 154, 150], count: atlasSide * atlasSide)
 
         for (tIdx, tri) in mesh.triangles.enumerated() {
-            guard tri.0 < mesh.vertices.count, tri.1 < mesh.vertices.count, tri.2 < mesh.vertices.count else {
-                continue
-            }
-            let v0 = mesh.vertices[tri.0]
-            let v1 = mesh.vertices[tri.1]
-            let v2 = mesh.vertices[tri.2]
+            guard tri.0 < mesh.vertices.count, tri.1 < mesh.vertices.count, tri.2 < mesh.vertices.count else { continue }
+            let v0 = mesh.vertices[tri.0], v1 = mesh.vertices[tri.1], v2 = mesh.vertices[tri.2]
             let base = UInt32(positions.count)
             positions.append(SIMD3<Float>(Float(v0[0]), Float(v0[1]), Float(v0[2])))
             positions.append(SIMD3<Float>(Float(v1[0]), Float(v1[1]), Float(v1[2])))
             positions.append(SIMD3<Float>(Float(v2[0]), Float(v2[1]), Float(v2[2])))
-            indices.append(contentsOf: [base, base + 1, base + 2])
+            indices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 1])
 
-            let col = tIdx % atlasSide
-            let row = tIdx / atlasSide
-            let u = (Float(col) + 0.5) / Float(atlasSide)
-            let v = 1.0 - (Float(row) + 0.5) / Float(atlasSide)
-            let uv = SIMD2<Float>(u, v)
-            uvs.append(contentsOf: [uv, uv, uv])
-
-            if hasRGB {
-                let c0 = mesh.vertexColors[tri.0]
-                let c1 = mesh.vertexColors[tri.1]
-                let c2 = mesh.vertexColors[tri.2]
-                atlasColors[row * atlasSide + col] = [
-                    UInt8((Int(c0[0]) + Int(c1[0]) + Int(c2[0])) / 3),
-                    UInt8((Int(c0[1]) + Int(c1[1]) + Int(c2[1])) / 3),
-                    UInt8((Int(c0[2]) + Int(c1[2]) + Int(c2[2])) / 3)
-                ]
+            if let bUV = bakedUVs {
+                let off = tIdx * 6
+                uvs.append(SIMD2<Float>(bUV[off], bUV[off + 1]))
+                uvs.append(SIMD2<Float>(bUV[off + 2], bUV[off + 3]))
+                uvs.append(SIMD2<Float>(bUV[off + 4], bUV[off + 5]))
+            } else {
+                let col = tIdx % atlasSide, row = tIdx / atlasSide
+                let uv = SIMD2<Float>((Float(col) + 0.5) / Float(atlasSide), 1.0 - (Float(row) + 0.5) / Float(atlasSide))
+                uvs.append(contentsOf: [uv, uv, uv])
+                if hasRGB {
+                    let c0 = mesh.vertexColors[tri.0], c1 = mesh.vertexColors[tri.1], c2 = mesh.vertexColors[tri.2]
+                    atlasColors[row * atlasSide + col] = [
+                        UInt8((Int(c0[0]) + Int(c1[0]) + Int(c2[0])) / 3),
+                        UInt8((Int(c0[1]) + Int(c1[1]) + Int(c2[1])) / 3),
+                        UInt8((Int(c0[2]) + Int(c1[2]) + Int(c2[2])) / 3)
+                    ]
+                }
             }
         }
 
@@ -195,7 +220,11 @@ public final class TerrainSceneController {
         descriptor.textureCoordinates = MeshBuffers.TextureCoordinates(uvs)
         descriptor.primitives = .triangles(indices)
 
-        if let tex = makeRGBTexture(colors: atlasColors, width: atlasSide, height: atlasSide) {
+        if let photoTex = bakedTexResource {
+            var mat = UnlitMaterial()
+            mat.color = .init(texture: .init(photoTex))
+            self.realColorMaterial = mat
+        } else if let tex = makeRGBTexture(colors: atlasColors, width: atlasSide, height: atlasSide) {
             var pbr = PhysicallyBasedMaterial()
             pbr.baseColor = .init(texture: .init(tex))
             pbr.roughness = 0.85

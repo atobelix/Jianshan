@@ -130,11 +130,12 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
                 let tsdf = SpatialTSDFVolume(voxelSize: voxelSize)
                 let strideStep = max(1, keyframes.count / maxFramesToFuse)
                 let selectedIndices = Array(stride(from: 0, to: keyframes.count, by: strideStep))
+                let selectedKeyframes = selectedIndices.map { keyframes[$0] }
 
                 continuation.yield(ReconstructionProgress(
                     fractionCompleted: 0.06,
                     stage: .preparing,
-                    message: "初始化 3D 体素空间（共 \(selectedIndices.count) 个机位）...",
+                    message: "初始化 3D 投影体素空间（共 \(selectedIndices.count) 个机位）...",
                     cameraTrajectory: trajectory,
                     activeCameraIndex: 0
                 ))
@@ -147,29 +148,31 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
                     }
                     let kf = keyframes[kfIdx]
                     let imgURL = inputFramesDirectory.appendingPathComponent(kf.imageFilename)
-                    let camPos = kf.cameraTransform.count == 16
-                        ? SIMD3<Float>(kf.cameraTransform[12], kf.cameraTransform[13], kf.cameraTransform[14])
-                        : SIMD3<Float>(0, 0, 0)
 
-                    if let dense = depthEstimator.backprojectMetricCloud(
+                    // Frame 2+ locks disparity alignment onto BOTH ARKit sparse anchors and already-fused TSDF surface
+                    var anchors = rawCloud.vertices
+                    if fusedFrames >= 1 {
+                        anchors.append(contentsOf: tsdf.sampleSurfaceAnchors(minWeight: 1.5, maxCount: 600))
+                    }
+
+                    if let depthFrame = depthEstimator.predictMetricDepthFrame(
                         imageURL: imgURL,
                         keyframe: kf,
-                        anchorPoints: rawCloud.vertices,
-                        sampleStride: sampleStride
+                        anchorPoints: anchors
                     ) {
-                        tsdf.integrate(points: dense.points, colors: dense.colors, cameraPosition: camPos, frameWeight: 1.0)
+                        tsdf.integrateDepthMap(depthFrame, sampleStride: max(3, sampleStride / 2), frameWeight: 1.0)
                         fusedFrames += 1
                     }
 
                     // Stream live colored high-confidence 3D space + active camera cone along the track
-                    let frac = 0.08 + 0.72 * (Double(stepIdx + 1) / Double(max(1, selectedIndices.count)))
-                    let preview = tsdf.extractColoredPreviewCloud(minConfidenceWeight: fusedFrames >= 3 ? 1.5 : 0.8, maxPoints: 5000)
+                    let frac = 0.08 + 0.68 * (Double(stepIdx + 1) / Double(max(1, selectedIndices.count)))
+                    let preview = tsdf.extractColoredPreviewCloud(minConfidenceWeight: fusedFrames >= 3 ? 1.8 : 0.8, maxPoints: 5000)
                     continuation.yield(ReconstructionProgress(
                         fractionCompleted: frac,
                         stage: .denseReconstruction,
                         iterationIndex: stepIdx + 1,
                         totalIterations: selectedIndices.count,
-                        message: "按拍摄轨道融合机位 \(stepIdx + 1)/\(selectedIndices.count)（\(tsdf.allocatedVoxelCount) 体素）...",
+                        message: "投影融合机位 \(stepIdx + 1)/\(selectedIndices.count)（\(tsdf.allocatedVoxelCount) 体素）...",
                         previewMesh: preview.vertices.isEmpty ? nil : preview,
                         cameraTrajectory: trajectory,
                         activeCameraIndex: kfIdx
@@ -178,20 +181,43 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
 
                 if fusedFrames > 0 {
                     continuation.yield(ReconstructionProgress(
-                        fractionCompleted: 0.88,
+                        fractionCompleted: 0.80,
                         stage: .smoothingIterations,
-                        message: "提取 3D Surface Nets 空间网格与真彩色纹理...",
+                        message: "提取 3D 网格并执行 Taubin 保体积平滑去噪...",
                         cameraTrajectory: trajectory,
                         activeCameraIndex: selectedIndices.last
                     ))
 
-                    let minWeight: Float = fusedFrames >= 4 ? 1.8 : 1.0
+                    let minWeight: Float = fusedFrames >= 4 ? 2.0 : 1.0
                     var mesh3D = tsdf.extractSurfaceNetsMesh(minConfidenceWeight: minWeight)
                     if mesh3D.triangles.isEmpty {
-                        mesh3D = tsdf.extractSurfaceNetsMesh(minConfidenceWeight: 0.6)
+                        mesh3D = tsdf.extractSurfaceNetsMesh(minConfidenceWeight: 0.8)
+                    }
+                    if !mesh3D.triangles.isEmpty {
+                        mesh3D = MeshPostProcessor.cleanAndSmooth(mesh3D, smoothingIterations: 4)
                     }
 
                     if !mesh3D.triangles.isEmpty {
+                        continuation.yield(ReconstructionProgress(
+                            fractionCompleted: 0.90,
+                            stage: .texturing,
+                            message: "多视角高清照片 UV 纹理烘焙（2048×2048）...",
+                            previewMesh: mesh3D,
+                            cameraTrajectory: trajectory,
+                            activeCameraIndex: selectedIndices.last
+                        ))
+
+                        let texOut = outDir.appendingPathComponent("model_texture.png")
+                        let uvOut = outDir.appendingPathComponent("model_uv.bin")
+                        _ = MultiViewTextureBaker.bake(
+                            mesh: mesh3D,
+                            keyframes: selectedKeyframes,
+                            framesDirectory: inputFramesDirectory,
+                            outputTextureURL: texOut,
+                            outputUVURL: uvOut,
+                            atlasSize: 2048
+                        )
+
                         let plyOut = outDir.appendingPathComponent("model_raw.ply")
                         let objOut = outDir.appendingPathComponent("model_raw.obj")
                         try meshIO.writePLY(mesh3D, to: plyOut)
@@ -201,7 +227,7 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
                             fractionCompleted: 1.0,
                             stage: .completed,
                             estimatedRemainingSeconds: 0,
-                            message: "三维空间重建完成（\(mesh3D.triangles.count) 三角面）",
+                            message: "三维空间重建完成（\(mesh3D.triangles.count) 三角面 · 高清照片贴图）",
                             outputModelURL: plyOut,
                             previewMesh: mesh3D,
                             cameraTrajectory: nil,

@@ -2,9 +2,48 @@ import Foundation
 import simd
 import JianshanDomain
 
+/// Metric depth frame with camera pose and intrinsics for true projective TSDF fusion.
+public struct DepthMapFrame: Sendable {
+    public let width: Int
+    public let height: Int
+    /// Metric depth in meters (row-major `y * width + x`; <= 0 means invalid).
+    public let depths: [Float]
+    /// RGBA8 image bytes at depth map resolution (`width * height * 4`).
+    public let rgbBytes: [UInt8]
+    public let camToWorld: simd_float4x4
+    public let worldToCam: simd_float4x4
+    public let fx: Float
+    public let fy: Float
+    public let cx: Float
+    public let cy: Float
+
+    public init(
+        width: Int,
+        height: Int,
+        depths: [Float],
+        rgbBytes: [UInt8],
+        camToWorld: simd_float4x4,
+        fx: Float,
+        fy: Float,
+        cx: Float,
+        cy: Float
+    ) {
+        self.width = width
+        self.height = height
+        self.depths = depths
+        self.rgbBytes = rgbBytes
+        self.camToWorld = camToWorld
+        self.worldToCam = camToWorld.inverse
+        self.fx = fx
+        self.fy = fy
+        self.cx = cx
+        self.cy = cy
+    }
+}
+
 /// True 3D Sparse Hash Truncated Signed Distance Field (TSDF) volume with:
-/// - Multi-view weighted fusion (supports vertical walls, chairs, desks, overhangs, and terrain)
-/// - Free-space ray carving (decays false single-frame ghost points when later camera rays pass through)
+/// - True projective multi-view TSDF fusion (prevents multi-layer onion-skin surfaces)
+/// - Continuous projective free-space carving + ray-march carving
 /// - Exact 3D Surface Nets manifold triangle mesh extraction with fused RGB vertex colors
 public final class SpatialTSDFVolume: @unchecked Sendable {
     public struct VoxelKey: Hashable, Sendable {
@@ -32,8 +71,147 @@ public final class SpatialTSDFVolume: @unchecked Sendable {
 
     public init(voxelSize: Float = 0.035, maxVoxelCount: Int = 2_000_000) {
         self.voxelSize = max(0.015, voxelSize)
-        self.truncationDistance = self.voxelSize * 3.0
+        self.truncationDistance = self.voxelSize * 5.0
         self.maxVoxelCount = max(1_000, maxVoxelCount)
+    }
+
+    /// Returns high-confidence already-fused surface voxel centers so subsequent frames can align
+    /// their monocular depth scale/shift directly onto the evolving TSDF surface (preventing layer drift).
+    public func sampleSurfaceAnchors(minWeight: Float = 1.5, maxCount: Int = 600) -> [[Double]] {
+        lock.lock()
+        defer { lock.unlock() }
+        var anchors: [[Double]] = []
+        let candidates = voxels.filter { $0.value.weight >= minWeight && abs($0.value.tsdf) <= 0.28 }
+        guard !candidates.isEmpty else { return [] }
+        let step = max(1, candidates.count / max(1, maxCount))
+        var idx = 0
+        for (k, _) in candidates {
+            defer { idx += 1 }
+            guard idx % step == 0 else { continue }
+            anchors.append([
+                (Double(k.x) + 0.5) * Double(voxelSize),
+                (Double(k.y) + 0.5) * Double(voxelSize),
+                (Double(k.z) + 0.5) * Double(voxelSize)
+            ])
+            if anchors.count >= maxCount { break }
+        }
+        return anchors
+    }
+
+    /// True projective TSDF integration:
+    /// 1. Projects all existing allocated voxels into the camera depth map for continuous
+    ///    multi-view averaging & exact free-space carving (eliminates parallel onion-skin layers).
+    /// 2. Allocates new surface-band voxels for freshly observed regions within `maxVoxelCount`.
+    public func integrateDepthMap(
+        _ frame: DepthMapFrame,
+        sampleStride: Int = 4,
+        frameWeight: Float = 1.0
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        let w = frame.width
+        let h = frame.height
+        guard w > 4, h > 4, frame.depths.count == w * h else { return }
+
+        let trunc = truncationDistance
+        let invVoxel = 1.0 / voxelSize
+        let hasRGB = frame.rgbBytes.count >= w * h * 4
+
+        // Pass 1: Projective update of ALL existing voxels visible in this camera frustum
+        let existingKeys = Array(voxels.keys)
+        for key in existingKeys {
+            let worldPos = SIMD3<Float>(
+                (Float(key.x) + 0.5) * voxelSize,
+                (Float(key.y) + 0.5) * voxelSize,
+                (Float(key.z) + 0.5) * voxelSize
+            )
+            let camH = frame.worldToCam * SIMD4<Float>(worldPos.x, worldPos.y, worldPos.z, 1.0)
+            let voxelZ = -camH.z
+            guard voxelZ > 0.2 && voxelZ < 7.5 else { continue }
+
+            let u = Int((camH.x * frame.fx / voxelZ + frame.cx).rounded())
+            let v = Int((-camH.y * frame.fy / voxelZ + frame.cy).rounded())
+            guard u >= 1, u < w - 1, v >= 1, v < h - 1 else { continue }
+
+            let measuredZ = frame.depths[v * w + u]
+            guard measuredZ.isFinite && measuredZ > 0.25 && measuredZ < 7.5 else { continue }
+
+            let sdf = measuredZ - voxelZ
+            guard sdf >= -trunc else { continue } // Behind surface beyond truncation band -> ignore
+
+            let normalizedTSDF = simd_clamp(sdf / trunc, -1.0, 1.0)
+            let obsW: Float = abs(sdf) <= trunc ? frameWeight : (frameWeight * 0.70)
+
+            guard var existing = voxels[key] else { continue }
+            let newWeight = min(existing.weight + obsW, 60.0)
+            existing.tsdf = (existing.tsdf * existing.weight + normalizedTSDF * obsW) / newWeight
+            existing.weight = newWeight
+
+            if hasRGB && abs(sdf) <= voxelSize * 1.5 {
+                let rgbIdx = (v * w + u) * 4
+                let rgb = SIMD3<Float>(
+                    Float(frame.rgbBytes[rgbIdx]),
+                    Float(frame.rgbBytes[rgbIdx + 1]),
+                    Float(frame.rgbBytes[rgbIdx + 2])
+                )
+                existing.colorSum += rgb * frameWeight
+                existing.colorWeight += frameWeight
+            }
+            voxels[key] = existing
+        }
+
+        // Pass 2: Allocate new voxels in the surface band around observed depth pixels
+        let camPos = SIMD3<Float>(frame.camToWorld.columns.3.x, frame.camToWorld.columns.3.y, frame.camToWorld.columns.3.z)
+        let step = max(2, sampleStride)
+        let bandOffsets: [Float] = [-2.0, -1.0, 0.0, 1.0, 2.0]
+
+        for py in stride(from: step, to: h - step, by: step) {
+            for px in stride(from: step, to: w - step, by: step) {
+                let z = frame.depths[py * w + px]
+                guard z.isFinite && z > 0.25 && z < 7.0 else { continue }
+
+                let xCam = (Float(px) - frame.cx) * z / frame.fx
+                let yCam = -(Float(py) - frame.cy) * z / frame.fy
+                let surfH = frame.camToWorld * SIMD4<Float>(xCam, yCam, -z, 1.0)
+                let surf = SIMD3<Float>(surfH.x, surfH.y, surfH.z)
+                let ray = surf - camPos
+                let rayLen = simd_length(ray)
+                guard rayLen > 0.2 else { continue }
+                let dir = ray / rayLen
+
+                let rgb: SIMD3<Float>
+                if hasRGB {
+                    let idx = (py * w + px) * 4
+                    rgb = SIMD3<Float>(
+                        Float(frame.rgbBytes[idx]),
+                        Float(frame.rgbBytes[idx + 1]),
+                        Float(frame.rgbBytes[idx + 2])
+                    )
+                } else {
+                    rgb = SIMD3<Float>(150, 154, 150)
+                }
+
+                for mult in bandOffsets {
+                    let offset = mult * voxelSize * 0.9
+                    let pos = surf + dir * offset
+                    let key = VoxelKey(
+                        Int32(floor(pos.x * invVoxel)),
+                        Int32(floor(pos.y * invVoxel)),
+                        Int32(floor(pos.z * invVoxel))
+                    )
+                    guard voxels[key] == nil, voxels.count < maxVoxelCount else { continue }
+                    let normalizedTSDF = simd_clamp((-offset) / trunc, -1.0, 1.0)
+                    let colorW: Float = abs(mult) <= 1.0 ? frameWeight : 0.0
+                    voxels[key] = VoxelData(
+                        tsdf: normalizedTSDF,
+                        weight: frameWeight,
+                        colorSum: colorW > 0 ? rgb * colorW : .zero,
+                        colorWeight: colorW
+                    )
+                }
+            }
+        }
     }
 
     public var allocatedVoxelCount: Int {

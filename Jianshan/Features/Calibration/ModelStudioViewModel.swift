@@ -216,25 +216,20 @@ public final class ModelStudioViewModel {
             do {
                 for try await progress in stream {
                     self.reconstructionProgress = progress
-                    if let previewMesh = progress.previewMesh {
-                        self.sceneController.updatePreviewMesh(previewMesh)
-                        self.sceneController.setRenderMode(self.renderMode)
-                    }
-                    self.sceneController.updateCameraTrajectory(
-                        progress.cameraTrajectory,
-                        activeIndex: progress.activeCameraIndex
-                    )
                     if let outputURL = progress.outputModelURL {
                         var updated = self.project
                         updated.rawModelRelativePath = "reconstruction/\(outputURL.lastPathComponent)"
                         updated.updatedAt = Date()
                         try? await self.container.projectStore.saveProject(updated)
                         self.project = updated
-                        if progress.previewMesh == nil {
-                            self.sceneController.loadModel(at: outputURL)
-                        }
+                        self.sceneController.loadModel(at: outputURL)
+                        self.sceneController.setRenderMode(self.renderMode)
                         self.sceneController.updateCameraTrajectory(nil, activeIndex: nil)
                         self.hasReconstructedMesh = true
+                    } else if let previewMesh = progress.previewMesh {
+                        self.sceneController.updatePreviewMesh(previewMesh)
+                        self.sceneController.setRenderMode(self.renderMode)
+                        self.sceneController.updateCameraTrajectory(progress.cameraTrajectory, activeIndex: progress.activeCameraIndex)
                     }
                 }
             } catch {

@@ -55,6 +55,110 @@ public final class CoreMLDepthEstimator: @unchecked Sendable {
         return try? VNCoreMLModel(for: mlModel)
     }
 
+    /// Runs Depth Anything V2 on ANE and aligns relative inverse depth in exact disparity space
+    /// (`1/z = alpha * d_rel + beta`) against ARKit + evolving TSDF surface anchors.
+    public func predictMetricDepthFrame(
+        imageURL: URL,
+        keyframe: KeyframeMeta,
+        anchorPoints: [[Double]]
+    ) -> DepthMapFrame? {
+        autoreleasepool {
+            guard let vnModel,
+                  let ciImage = CIImage(contentsOf: imageURL),
+                  keyframe.cameraTransform.count == 16,
+                  keyframe.intrinsics.count == 9 else {
+                return nil
+            }
+
+            let request = VNCoreMLRequest(model: vnModel)
+            request.imageCropAndScaleOption = .scaleFill
+            let handler = VNImageRequestHandler(ciImage: ciImage, options: [:])
+            do {
+                try handler.perform([request])
+            } catch {
+                JianshanLog.reconstruction.error("Core ML depth inference failed: \(error.localizedDescription, privacy: .public)")
+                return nil
+            }
+
+            let depthMap: (width: Int, height: Int, values: [Float])
+            if let pbObs = request.results?.first as? VNPixelBufferObservation {
+                depthMap = extractFloatDepthMap(from: pbObs.pixelBuffer)
+            } else if let fvObs = request.results?.first as? VNCoreMLFeatureValueObservation {
+                if let pb = fvObs.featureValue.imageBufferValue {
+                    depthMap = extractFloatDepthMap(from: pb)
+                } else if let arr = fvObs.featureValue.multiArrayValue {
+                    depthMap = extractFloatDepthMap(from: arr)
+                } else {
+                    return nil
+                }
+            } else {
+                return nil
+            }
+
+            guard depthMap.width > 4, depthMap.height > 4, !depthMap.values.isEmpty else {
+                return nil
+            }
+
+            let camToWorld = matrix4x4(from: keyframe.cameraTransform)
+            let worldToCam = camToWorld.inverse
+            let intrinsics = matrix3x3(from: keyframe.intrinsics)
+            let imgW = Float(ciImage.extent.width)
+            let imgH = Float(ciImage.extent.height)
+            guard imgW > 1, imgH > 1 else { return nil }
+
+            // Align in exact disparity space: 1/z_metric = alpha * d_rel + beta
+            var dispPairs: [(rel: Double, metric: Double)] = []
+            for p in anchorPoints where p.count == 3 {
+                let camH = worldToCam * SIMD4<Float>(Float(p[0]), Float(p[1]), Float(p[2]), 1.0)
+                let zMetric = Double(-camH.z)
+                guard zMetric > 0.25 && zMetric < 8.5 else { continue }
+                let proj = intrinsics * SIMD3<Float>(camH.x / (-camH.z), -camH.y / (-camH.z), 1.0)
+                let uNorm = Double(proj.x / imgW)
+                let vNorm = Double(proj.y / imgH)
+                guard uNorm >= 0.03 && uNorm <= 0.97 && vNorm >= 0.03 && vNorm <= 0.97 else { continue }
+
+                let dx = min(max(Int(uNorm * Double(depthMap.width)), 0), depthMap.width - 1)
+                let dy = min(max(Int(vNorm * Double(depthMap.height)), 0), depthMap.height - 1)
+                let dRel = Double(depthMap.values[dy * depthMap.width + dx])
+                if dRel.isFinite && dRel > 1e-4 {
+                    dispPairs.append((rel: dRel, metric: 1.0 / zMetric))
+                }
+            }
+
+            guard let (alpha, beta) = Self.solveRobustScaleShift(pairs: dispPairs), alpha > 1e-6 else {
+                return nil
+            }
+
+            let fx = intrinsics.columns.0.x * (Float(depthMap.width) / imgW)
+            let fy = intrinsics.columns.1.y * (Float(depthMap.height) / imgH)
+            let cx = intrinsics.columns.2.x * (Float(depthMap.width) / imgW)
+            let cy = intrinsics.columns.2.y * (Float(depthMap.height) / imgH)
+            guard fx > 1, fy > 1 else { return nil }
+
+            var metricDepths = [Float](repeating: 0, count: depthMap.width * depthMap.height)
+            for i in 0..<metricDepths.count {
+                let dRel = Double(depthMap.values[i])
+                guard dRel.isFinite && dRel > 1e-4 else { continue }
+                let invZ = alpha * dRel + beta
+                guard invZ > 0.12 && invZ < 4.0 else { continue } // 0.25m .. 8.3m
+                metricDepths[i] = Float(1.0 / invZ)
+            }
+
+            let rgbBytes = renderRGBBytes(ciImage: ciImage, width: depthMap.width, height: depthMap.height)
+            return DepthMapFrame(
+                width: depthMap.width,
+                height: depthMap.height,
+                depths: metricDepths,
+                rgbBytes: rgbBytes,
+                camToWorld: camToWorld,
+                fx: fx,
+                fy: fy,
+                cx: cx,
+                cy: cy
+            )
+        }
+    }
+
     public func backprojectMetricCloud(
         imageURL: URL,
         keyframe: KeyframeMeta,

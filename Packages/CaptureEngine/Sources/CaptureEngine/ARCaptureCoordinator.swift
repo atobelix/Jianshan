@@ -37,9 +37,9 @@ public struct CaptureTelemetry: Sendable {
 }
 
 /// Manages ARWorldTrackingConfiguration with adaptive auto-focus (per-frame intrinsics recorded),
-/// dwell-based refinement capture, batched live visual coverage feedback (translucent blue unscanned
-/// guide + single-draw-call triangulated scanned mesh + shared-mesh camera pose cones), and
-/// thread-safe multi-view cross-validated RGB point tracking.
+/// dwell-based refinement capture, continuous hydrodynamic-style triangulated wireframe surface
+/// fitting (`ARPlaneAnchor.geometry` with dual-state translucent-blue -> thin-wireframe transparent
+/// transition), and thread-safe multi-view cross-validated RGB point tracking.
 ///
 /// Threading contract:
 /// - All mutable session/telemetry state is synchronized by `stateLock` (`NSLock`).
@@ -52,12 +52,17 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
 
     private weak var attachedARView: ARView?
     private let overlayAnchor = AnchorEntity(world: .zero)
+    private let planeMeshContainer = Entity()
     private let frustumContainer = Entity()
-    private let unscannedGuideAnchor = AnchorEntity(.camera)
-    private var unscannedGuideEntity: ModelEntity?
-    private var scannedMeshEntity: ModelEntity?
+
+    // MainActor-only visual caches for continuous triangulated plane wireframes
+    private var planeEntities: [UUID: (root: Entity, fill: ModelEntity, wire: ModelEntity, updates: Int)] = [:]
     private var sharedFrustumMesh: MeshResource?
     private var sharedFrustumMaterial: UnlitMaterial?
+    private var unscannedFillMaterial: UnlitMaterial?
+    private var fittedFillMaterial: UnlitMaterial?
+    private var unscannedWireMaterial: UnlitMaterial?
+    private var fittedWireMaterial: UnlitMaterial?
 
     private let filter = KeyframeFilter()
     private let pointTracker = FeaturePointTracker(minObservations: 3, maxStdDevMeters: 0.06)
@@ -87,6 +92,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     public override init() {
         super.init()
         session.delegate = self
+        overlayAnchor.addChild(planeMeshContainer)
         overlayAnchor.addChild(frustumContainer)
     }
 
@@ -102,36 +108,16 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         arView.session = session
         arView.automaticallyConfigureSession = false
         arView.scene.addAnchor(overlayAnchor)
-        arView.scene.addAnchor(unscannedGuideAnchor)
-        setupUnscannedBlueGuide()
         setupSharedVisualResources()
     }
 
     @MainActor
-    private func setupUnscannedBlueGuide() {
-        unscannedGuideAnchor.children.removeAll()
-        let plane = MeshResource.generatePlane(width: 1.5, depth: 1.5)
-        var mat = UnlitMaterial(color: UIColor(red: 0.12, green: 0.56, blue: 0.96, alpha: 0.14))
-        mat.blending = .transparent(opacity: 0.14)
-        let entity = ModelEntity(mesh: plane, materials: [mat])
-        entity.position = SIMD3<Float>(0, 0, -1.2)
-        entity.orientation = simd_quatf(angle: .pi / 2, axis: SIMD3<Float>(1, 0, 0))
-        entity.isEnabled = false
-        unscannedGuideAnchor.addChild(entity)
-        unscannedGuideEntity = entity
-    }
-
-    @MainActor
     private func setupSharedVisualResources() {
-        let w: Float = 0.022
-        let h: Float = 0.015
-        let d: Float = -0.042
+        let w: Float = 0.020, h: Float = 0.013, d: Float = -0.038
         let positions: [SIMD3<Float>] = [
             SIMD3<Float>(0, 0, 0),
-            SIMD3<Float>(-w,  h, d),
-            SIMD3<Float>( w,  h, d),
-            SIMD3<Float>( w, -h, d),
-            SIMD3<Float>(-w, -h, d)
+            SIMD3<Float>(-w,  h, d), SIMD3<Float>( w,  h, d),
+            SIMD3<Float>( w, -h, d), SIMD3<Float>(-w, -h, d)
         ]
         let indices: [UInt32] = [
             0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1,
@@ -141,9 +127,29 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         desc.positions = MeshBuffers.Positions(positions)
         desc.primitives = .triangles(indices)
         sharedFrustumMesh = try? MeshResource.generate(from: [desc])
-        var mat = UnlitMaterial(color: UIColor(red: 0.25, green: 0.85, blue: 0.78, alpha: 0.26))
-        mat.blending = .transparent(opacity: 0.26)
-        sharedFrustumMaterial = mat
+
+        var fMat = UnlitMaterial(color: UIColor(red: 0.25, green: 0.85, blue: 0.78, alpha: 0.22))
+        fMat.blending = .transparent(opacity: 0.22)
+        sharedFrustumMaterial = fMat
+
+        // Dual-state ocean-simulation triangulated mesh materials:
+        // Newly discovered / unfitted -> soft translucent ocean blue
+        var uFill = UnlitMaterial(color: UIColor(red: 0.14, green: 0.56, blue: 0.98, alpha: 0.22))
+        uFill.blending = .transparent(opacity: 0.22)
+        unscannedFillMaterial = uFill
+
+        var uWire = UnlitMaterial(color: UIColor(red: 0.42, green: 0.78, blue: 1.0, alpha: 0.65))
+        uWire.blending = .transparent(opacity: 0.65)
+        unscannedWireMaterial = uWire
+
+        // Stabilized / fitted -> ultra-transparent fill + crisp thin cyan-white triangular wireframe
+        var fitFill = UnlitMaterial(color: UIColor(red: 0.20, green: 0.90, blue: 0.85, alpha: 0.03))
+        fitFill.blending = .transparent(opacity: 0.03)
+        fittedFillMaterial = fitFill
+
+        var fitWire = UnlitMaterial(color: UIColor(red: 0.72, green: 0.98, blue: 1.0, alpha: 0.70))
+        fitWire.blending = .transparent(opacity: 0.70)
+        fittedWireMaterial = fitWire
     }
 
     public func startSession(
@@ -169,10 +175,9 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         pointTracker.reset()
 
         Task { @MainActor [weak self] in
-            self?.scannedMeshEntity?.removeFromParent()
-            self?.scannedMeshEntity = nil
+            self?.planeMeshContainer.children.removeAll()
+            self?.planeEntities.removeAll()
             self?.frustumContainer.children.removeAll()
-            self?.unscannedGuideEntity?.isEnabled = false
         }
 
         let config = ARWorldTrackingConfiguration()
@@ -225,9 +230,6 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
 
     public func setRecording(_ enabled: Bool) {
         withState { self.isRecording = enabled }
-        Task { @MainActor [weak self] in
-            self?.unscannedGuideEntity?.isEnabled = enabled
-        }
     }
 
     public func setAutoCapture(_ enabled: Bool) {
@@ -238,6 +240,153 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     public func triggerManualShot() {
         withState { self.pendingManualShot = true }
     }
+
+    // MARK: - Continuous Triangulated Wireframe Fitting (ARPlaneAnchor.geometry)
+
+    public func session(_ session: ARSession, didAdd anchors: [ARAnchor]) {
+        let planes = anchors.compactMap { $0 as? ARPlaneAnchor }
+        guard !planes.isEmpty else { return }
+        let snapshots = planes.map { PlaneSnapshot(anchor: $0) }
+        Task { @MainActor [weak self] in
+            for snap in snapshots { self?.upsertPlaneWireframe(snap) }
+        }
+    }
+
+    public func session(_ session: ARSession, didUpdate anchors: [ARAnchor]) {
+        let planes = anchors.compactMap { $0 as? ARPlaneAnchor }
+        guard !planes.isEmpty else { return }
+        let snapshots = planes.map { PlaneSnapshot(anchor: $0) }
+        Task { @MainActor [weak self] in
+            for snap in snapshots { self?.upsertPlaneWireframe(snap) }
+        }
+    }
+
+    public func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
+        let ids = anchors.compactMap { ($0 as? ARPlaneAnchor)?.identifier }
+        guard !ids.isEmpty else { return }
+        Task { @MainActor [weak self] in
+            for id in ids {
+                self?.planeEntities[id]?.root.removeFromParent()
+                self?.planeEntities.removeValue(forKey: id)
+            }
+        }
+    }
+
+    private struct PlaneSnapshot: Sendable {
+        let id: UUID
+        let transform: simd_float4x4
+        let vertices: [SIMD3<Float>]
+        let triangleIndices: [Int16]
+
+        init(anchor: ARPlaneAnchor) {
+            self.id = anchor.identifier
+            self.transform = anchor.transform
+            let g = anchor.geometry
+            self.vertices = Array(g.vertices)
+            self.triangleIndices = Array(g.triangleIndices)
+        }
+    }
+
+    @MainActor
+    private func upsertPlaneWireframe(_ snap: PlaneSnapshot) {
+        guard snap.vertices.count >= 3, snap.triangleIndices.count >= 3 else { return }
+        let prevUpdates = planeEntities[snap.id]?.updates ?? 0
+        let nextUpdates = prevUpdates + 1
+        // Throttle geometry rebuilds after initial fit to stay silky-smooth at 60fps
+        if prevUpdates > 0 && nextUpdates % 3 != 0 && nextUpdates != 6 {
+            planeEntities[snap.id]?.root.transform = Transform(matrix: snap.transform)
+            planeEntities[snap.id]?.updates = nextUpdates
+            return
+        }
+
+        let isFitted = nextUpdates >= 6
+        guard let fillMesh = Self.buildPlaneFillMesh(vertices: snap.vertices, triIndices: snap.triangleIndices),
+              let wireMesh = Self.buildPlaneWireframeMesh(vertices: snap.vertices, triIndices: snap.triangleIndices) else {
+            return
+        }
+
+        let fillMat = (isFitted ? fittedFillMaterial : unscannedFillMaterial) ?? UnlitMaterial(color: .clear)
+        let wireMat = (isFitted ? fittedWireMaterial : unscannedWireMaterial) ?? UnlitMaterial(color: .white)
+
+        if var existing = planeEntities[snap.id] {
+            existing.root.transform = Transform(matrix: snap.transform)
+            existing.fill.model?.mesh = fillMesh
+            existing.fill.model?.materials = [fillMat]
+            existing.wire.model?.mesh = wireMesh
+            existing.wire.model?.materials = [wireMat]
+            existing.updates = nextUpdates
+            planeEntities[snap.id] = existing
+        } else {
+            let root = Entity()
+            root.transform = Transform(matrix: snap.transform)
+            let fillEntity = ModelEntity(mesh: fillMesh, materials: [fillMat])
+            let wireEntity = ModelEntity(mesh: wireMesh, materials: [wireMat])
+            root.addChild(fillEntity)
+            root.addChild(wireEntity)
+            planeMeshContainer.addChild(root)
+            planeEntities[snap.id] = (root, fillEntity, wireEntity, nextUpdates)
+        }
+    }
+
+    private static func buildPlaneFillMesh(vertices: [SIMD3<Float>], triIndices: [Int16]) -> MeshResource? {
+        var indices: [UInt32] = []
+        indices.reserveCapacity(triIndices.count * 2)
+        for i in stride(from: 0, to: triIndices.count - 2, by: 3) {
+            let a = UInt32(triIndices[i]), b = UInt32(triIndices[i + 1]), c = UInt32(triIndices[i + 2])
+            indices.append(contentsOf: [a, b, c, a, c, b])
+        }
+        var desc = MeshDescriptor(name: "PlaneFill")
+        desc.positions = MeshBuffers.Positions(vertices)
+        desc.primitives = .triangles(indices)
+        return try? MeshResource.generate(from: [desc])
+    }
+
+    /// Generates an ultra-thin continuous triangular wireframe ribbon mesh (2.2mm line width)
+    /// directly along the unique edges of `ARPlaneAnchor.geometry` for hydrodynamic/FEM visual clarity.
+    private static func buildPlaneWireframeMesh(vertices: [SIMD3<Float>], triIndices: [Int16]) -> MeshResource? {
+        struct EdgeKey: Hashable { let a: Int; let b: Int }
+        var uniqueEdges: Set<EdgeKey> = []
+        uniqueEdges.reserveCapacity(triIndices.count)
+
+        for i in stride(from: 0, to: triIndices.count - 2, by: 3) {
+            let i0 = Int(triIndices[i]), i1 = Int(triIndices[i + 1]), i2 = Int(triIndices[i + 2])
+            for (u, v) in [(i0, i1), (i1, i2), (i2, i0)] {
+                guard u < vertices.count, v < vertices.count, u != v else { continue }
+                uniqueEdges.insert(EdgeKey(a: min(u, v), b: max(u, v)))
+            }
+        }
+        guard !uniqueEdges.isEmpty else { return nil }
+
+        let halfW: Float = 0.0022
+        let lift = SIMD3<Float>(0, 0.0015, 0)
+        var pos: [SIMD3<Float>] = []
+        var idx: [UInt32] = []
+        pos.reserveCapacity(uniqueEdges.count * 4)
+        idx.reserveCapacity(uniqueEdges.count * 12)
+
+        for edge in uniqueEdges {
+            let a = vertices[edge.a] + lift
+            let b = vertices[edge.b] + lift
+            let d = b - a
+            let len = simd_length(d)
+            guard len > 0.01 else { continue }
+            // Plane local normal is +Y, so perp in plane is cross(d, +Y)
+            let perp = simd_normalize(SIMD3<Float>(-d.z, 0, d.x)) * halfW
+            let base = UInt32(pos.count)
+            pos.append(contentsOf: [a - perp, a + perp, b + perp, b - perp])
+            idx.append(contentsOf: [
+                base, base + 1, base + 2, base, base + 2, base + 3,
+                base, base + 2, base + 1, base, base + 3, base + 2
+            ])
+        }
+        guard !pos.isEmpty else { return nil }
+        var desc = MeshDescriptor(name: "PlaneWireframe")
+        desc.positions = MeshBuffers.Positions(pos)
+        desc.primitives = .triangles(idx)
+        return try? MeshResource.generate(from: [desc])
+    }
+
+    // MARK: - ARFrame Updates & Keyframe Capture
 
     public func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let tick = withState { () -> (count: Int, recording: Bool, auto: Bool, manual: Bool, busy: Bool, detecting: Bool, project: TerrainProject?, overlap: Double) in
@@ -266,12 +415,6 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             )
             if tick.count % 15 == 0, let project = tick.project {
                 emitTelemetry(frameCount: project.frameCount, warning: nil, overlap: tick.overlap)
-                if tick.recording {
-                    let sampled = pointTracker.verifiedPoints(maxCount: 900)
-                    Task { @MainActor [weak self] in
-                        self?.updateBatchedScannedMesh(from: sampled)
-                    }
-                }
             }
         }
 
@@ -283,64 +426,6 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             captureFrame(frame, force: true)
         } else if tick.recording && tick.auto && !tick.busy {
             captureFrame(frame, force: false)
-        }
-    }
-
-    /// Renders all scanned triangular coverage patches as a SINGLE batched `ModelEntity` (1 draw call,
-    /// bounded triangle count) to eliminate per-patch entity & MeshResource accumulation.
-    @MainActor
-    private func updateBatchedScannedMesh(from verified: [VerifiedColoredPoint]) {
-        guard verified.count >= 3 else { return }
-        let cellSize: Float = 0.24
-        var cellPoints: [SIMD3<Int32>: [VerifiedColoredPoint]] = [:]
-        cellPoints.reserveCapacity(min(verified.count, 320))
-
-        for pt in verified {
-            let key = SIMD3<Int32>(
-                Int32(floor(pt.position.x / cellSize)),
-                Int32(floor(pt.position.y / cellSize)),
-                Int32(floor(pt.position.z / cellSize))
-            )
-            if (cellPoints[key]?.count ?? 0) < 3 {
-                cellPoints[key, default: []].append(pt)
-            }
-        }
-
-        var positions: [SIMD3<Float>] = []
-        var indices: [UInt32] = []
-        let maxTriangles = 400
-        positions.reserveCapacity(min(cellPoints.count, maxTriangles) * 3)
-        indices.reserveCapacity(min(cellPoints.count, maxTriangles) * 6)
-
-        var triCount = 0
-        for pts in cellPoints.values where pts.count >= 3 {
-            guard triCount < maxTriangles else { break }
-            let p0 = pts[0].position
-            let p1 = pts[1].position
-            let p2 = pts[2].position
-            guard simd_distance(p0, p1) > 0.02, simd_distance(p1, p2) > 0.02 else { continue }
-
-            let base = UInt32(positions.count)
-            positions.append(contentsOf: [p0, p1, p2])
-            // Double-sided winding for iOS 17+ compatibility without UnlitMaterial.faceCulling
-            indices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 1])
-            triCount += 1
-        }
-
-        guard !positions.isEmpty else { return }
-        var desc = MeshDescriptor(name: "BatchedScanCoverage")
-        desc.positions = MeshBuffers.Positions(positions)
-        desc.primitives = .triangles(indices)
-        guard let mesh = try? MeshResource.generate(from: [desc]) else { return }
-
-        if let existing = scannedMeshEntity {
-            existing.model?.mesh = mesh
-        } else {
-            var mat = UnlitMaterial(color: UIColor(red: 0.18, green: 0.84, blue: 0.76, alpha: 0.34))
-            mat.blending = .transparent(opacity: 0.34)
-            let entity = ModelEntity(mesh: mesh, materials: [mat])
-            overlayAnchor.addChild(entity)
-            scannedMeshEntity = entity
         }
     }
 
@@ -389,8 +474,6 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             let forward = -SIMD3<Float>(cameraTransform.columns.2.x, cameraTransform.columns.2.y, cameraTransform.columns.2.z)
             let estPos = camPos + simd_normalize(forward) * 1.5
 
-            // Marked `isEstimated = true` and `isEnabled = false` so visual tag sightings NEVER
-            // pollute 7-parameter Umeyama geodetic fitting without true PnP pose.
             let newlyAdded = newTagIDs.map { tagID in
                 ControlPoint(
                     label: "Tag-\(tagID)（待标定）",
@@ -465,7 +548,6 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         let gravityArray = [state.gravity.x, state.gravity.y, state.gravity.z]
         let lensPosition = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)?.lensPosition ?? 0.5
 
-        // Encode CVPixelBuffer -> Data immediately so ARKit's buffer pool is released before disk I/O
         let encoded: (imageData: Data, thumbnailData: Data?)
         do {
             encoded = try DiskWriterActor.encodeFrameData(
