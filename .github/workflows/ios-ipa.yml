@@ -19,6 +19,8 @@ jobs:
   unsigned-ipa:
     runs-on: macos-15
     timeout-minutes: 40
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -81,6 +83,26 @@ jobs:
           path: ${{ runner.temp }}/ipa/Jianshan-unsigned.ipa
           if-no-files-found: error
           retention-days: 30
+
+      - name: Attach IPA to GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          IPA_SRC="$RUNNER_TEMP/ipa/Jianshan-unsigned.ipa"
+          IPA_NAMED="$RUNNER_TEMP/ipa/Jianshan-${VER}-unsigned.ipa"
+          cp "$IPA_SRC" "$IPA_NAMED"
+          SHA=$(shasum -a 256 "$IPA_NAMED" | awk '{print $1}')
+          NOTES=$(printf "## 见山 Jianshan %s\n\n- 安装包：\`Jianshan-%s-unsigned.ipa\`（arm64，iOS 17.0+，内置 \`DepthAnythingV2SmallF16.mlmodelc\`）\n- SHA256：\`%s\`\n" "$TAG" "$VER" "$SHA")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$IPA_NAMED" --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$IPA_NAMED" --title "$TAG" --notes "$NOTES"
+          fi
 
       - name: Upload archive log on failure
         if: failure()
