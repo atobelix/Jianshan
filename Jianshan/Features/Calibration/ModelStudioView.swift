@@ -1,36 +1,5 @@
 import SwiftUI
-import RealityKit
 import JianshanDomain
-import RenderingEngine
-
-struct TerrainCanvasRepresentable: UIViewRepresentable {
-    let controller: TerrainSceneController
-    let onTap: (CGPoint) -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(onTap: onTap)
-    }
-
-    func makeUIView(context: Context) -> ARView {
-        let view = ARView(frame: .zero, cameraMode: .nonAR, automaticallyConfigureSession: false)
-        controller.attach(to: view)
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
-        view.addGestureRecognizer(tap)
-        return view
-    }
-
-    func updateUIView(_ uiView: ARView, context: Context) {}
-
-    final class Coordinator: NSObject {
-        let onTap: (CGPoint) -> Void
-        init(onTap: @escaping (CGPoint) -> Void) { self.onTap = onTap }
-
-        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
-            guard let view = gesture.view else { return }
-            onTap(gesture.location(in: view))
-        }
-    }
-}
 
 public struct ModelStudioView: View {
     @Environment(\.dismiss) private var dismiss
@@ -39,6 +8,7 @@ public struct ModelStudioView: View {
     @State private var showingInspectorSheet = true
     @State private var showingExportSheet = false
     @State private var editingGCP: ControlPoint?
+    @State private var scaleBarLengthText = "1.00"
 
     public init(container: DIContainer, project: TerrainProject) {
         self._viewModel = State(initialValue: ModelStudioViewModel(container: container, project: project))
@@ -46,13 +16,30 @@ public struct ModelStudioView: View {
 
     public var body: some View {
         ZStack {
-            TerrainCanvasRepresentable(controller: viewModel.sceneController) { point in
-                viewModel.probeTerrain(at: point)
+            TerrainCanvasView(controller: viewModel.sceneController) { point in
+                viewModel.handleCanvasTap(at: point)
             }
             .ignoresSafeArea()
 
+            if !viewModel.sceneController.hasLoadedModel {
+                VStack(spacing: 10) {
+                    Image(systemName: "cube.transparent")
+                        .font(.system(size: 42))
+                        .foregroundStyle(.teal.opacity(0.8))
+                    Text("尚未生成三维地形模型")
+                        .font(.headline)
+                    Text("请在下方抽屉点击「手动触发重建」，将采集的关键帧与点云转为三维网格。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 40)
+                }
+                .padding(.bottom, 120)
+            }
+
             VStack {
                 topStudioHeader
+                modeSelectorBar
                 Spacer()
                 if let probe = viewModel.latestProbe {
                     ElevationProbeBubble(reading: probe) {
@@ -76,9 +63,8 @@ public struct ModelStudioView: View {
                 .padding(.trailing, 14)
             }
         }
-        .task {
-            await viewModel.loadInitialState()
-        }
+        .task { await viewModel.loadInitialState() }
+        .onDisappear { viewModel.stopListeners() }
         .sheet(isPresented: $showingInspectorSheet) {
             studioDrawerContent
                 .presentationDetents([.height(140), .medium, .large], selection: $sheetDetent)
@@ -91,10 +77,26 @@ public struct ModelStudioView: View {
                 .presentationDetents([.medium])
         }
         .sheet(item: $editingGCP) { gcp in
-            GCPEditorSheet(point: gcp) { updated in
-                viewModel.updateControlPoint(updated)
+            GCPEditorSheet(point: gcp, latestGNSS: viewModel.latestGNSS) { updated in
+                Task { await viewModel.saveControlPoint(updated) }
             }
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
+        }
+        .sheet(item: $viewModel.pendingNewGCP) { newGCP in
+            GCPEditorSheet(point: newGCP, latestGNSS: viewModel.latestGNSS) { saved in
+                Task { await viewModel.saveControlPoint(saved) }
+            }
+            .presentationDetents([.medium, .large])
+        }
+        .alert("输入已知标尺长度（米）", isPresented: $viewModel.showingScaleBarPrompt) {
+            TextField("例如 1.00", text: $scaleBarLengthText)
+                .keyboardType(.decimalPad)
+            Button("取消", role: .cancel) { viewModel.scaleBarPoints.removeAll() }
+            Button("应用比例尺") {
+                if let meters = Double(scaleBarLengthText) {
+                    Task { await viewModel.applyKnownScaleBar(distanceMeters: meters) }
+                }
+            }
         }
     }
 
@@ -125,6 +127,15 @@ public struct ModelStudioView: View {
             Spacer()
 
             Button {
+                Task { await viewModel.autoLevelWithIMUGravity() }
+            } label: {
+                Image(systemName: "level")
+                    .font(.subheadline)
+                    .padding(10)
+                    .background(.ultraThinMaterial, in: Circle())
+            }
+
+            Button {
                 showingExportSheet = true
             } label: {
                 Label("导出", systemImage: "square.and.arrow.up")
@@ -135,6 +146,27 @@ public struct ModelStudioView: View {
             }
         }
         .foregroundStyle(.white)
+    }
+
+    private var modeSelectorBar: some View {
+        HStack(spacing: 6) {
+            ForEach(StudioInteractionMode.allCases) { mode in
+                Button {
+                    viewModel.interactionMode = mode
+                } label: {
+                    Text(mode.rawValue)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule().fill(viewModel.interactionMode == mode ? Color.teal : Color.clear)
+                        )
+                        .foregroundStyle(viewModel.interactionMode == mode ? .black : .white)
+                }
+            }
+        }
+        .padding(4)
+        .background(.ultraThinMaterial, in: Capsule())
     }
 
     private var studioDrawerContent: some View {
@@ -149,15 +181,9 @@ public struct ModelStudioView: View {
             .padding(.top, 18)
 
             if let error = viewModel.errorMessage {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .padding(.horizontal, 16)
+                Text(error).font(.caption).foregroundStyle(.red).padding(.horizontal, 16)
             } else if let status = viewModel.statusMessage {
-                Text(status)
-                    .font(.caption)
-                    .foregroundStyle(.teal)
-                    .padding(.horizontal, 16)
+                Text(status).font(.caption).foregroundStyle(.teal).padding(.horizontal, 16)
             }
 
             ScrollView {
@@ -183,12 +209,8 @@ public struct ModelStudioView: View {
                         viewModel.selectedQuality = quality
                     } label: {
                         VStack(spacing: 4) {
-                            Text(quality.displayName)
-                                .font(.subheadline.weight(.semibold))
-                            Text(quality.subtitle)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                            Text(quality.displayName).font(.subheadline.weight(.semibold))
+                            Text(quality.subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
@@ -211,20 +233,14 @@ public struct ModelStudioView: View {
                         .progressViewStyle(.circular)
                         .tint(.teal)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(progress.message)
-                            .font(.subheadline)
+                        Text(progress.message).font(.subheadline)
                         if let rem = progress.estimatedRemainingSeconds {
-                            Text("预计剩余 \(Int(rem)) 秒")
-                                .font(.caption)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
+                            Text("预计剩余 \(Int(rem)) 秒").font(.caption).monospacedDigit().foregroundStyle(.secondary)
                         }
                     }
                     Spacer()
-                    Button("取消", role: .destructive) {
-                        viewModel.cancelReconstruction()
-                    }
-                    .font(.caption.weight(.semibold))
+                    Button("取消", role: .destructive) { viewModel.cancelReconstruction() }
+                        .font(.caption.weight(.semibold))
                 }
                 .padding(12)
                 .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
@@ -232,7 +248,7 @@ public struct ModelStudioView: View {
                 Button {
                     viewModel.startReconstruction()
                 } label: {
-                    Label("手动触发端侧重建 (\(viewModel.project.frameCount) 帧)", systemImage: "cube.fill")
+                    Label("手动触发重建 (\(viewModel.project.frameCount) 帧)", systemImage: "cube.fill")
                         .font(.headline)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 13)
@@ -247,21 +263,17 @@ public struct ModelStudioView: View {
 
     private var calibrationTab: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Prominent RMSE card
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("七参数配准均方根误差 (RMSE)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(.secondary)
                     if let rmse = viewModel.calibration.transform?.rmseMeters {
                         Text(String(format: "± %.2f cm (%.4f m)", rmse * 100.0, rmse))
-                            .font(.title3.weight(.bold))
-                            .monospacedDigit()
+                            .font(.title3.weight(.bold)).monospacedDigit()
                             .foregroundStyle(rmse < 0.05 ? .green : .yellow)
                     } else {
-                        Text("待解算（需至少 3 个控制点）")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.secondary)
+                        Text("待解算（请切换到「表面打点」选取 ≥3 个控制点）")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
@@ -280,15 +292,15 @@ public struct ModelStudioView: View {
 
             HStack {
                 Text("控制点列表 (\(viewModel.calibration.controlPoints.count))")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    viewModel.addSampleControlPoint()
+                    viewModel.interactionMode = .pickGCP
+                    sheetDetent = .height(140)
+                    viewModel.statusMessage = "请直接点击 3D 地形模型表面放置控制点。"
                 } label: {
-                    Label("添加控制点", systemImage: "plus.circle.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.teal)
+                    Label("在 3D 表面打点", systemImage: "mappin.and.ellipse")
+                        .font(.caption.weight(.semibold)).foregroundStyle(.teal)
                 }
             }
 
@@ -296,103 +308,47 @@ public struct ModelStudioView: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            Text(gcp.label)
-                                .font(.subheadline.weight(.semibold))
+                            Text(gcp.label).font(.subheadline.weight(.semibold))
                             if gcp.isOutlier {
                                 Text("残差异常")
                                     .font(.caption2.weight(.bold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                    .padding(.horizontal, 6).padding(.vertical, 2)
                                     .background(Color.red.opacity(0.25), in: Capsule())
                                     .foregroundStyle(.red)
                             }
                         }
                         if let proj = gcp.projected {
                             Text(String(format: "E %.2f  N %.2f  H %.3f m", proj.easting, proj.northing, proj.orthometricHeight))
-                                .font(.caption2)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
+                                .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
                         } else if let geo = gcp.geodetic {
                             Text(String(format: "%.6f°, %.6f°  H_ellip %.2f m", geo.latitude, geo.longitude, geo.ellipsoidalHeight))
-                                .font(.caption2)
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
+                                .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
+                        } else {
+                            Text("点击右侧铅笔录入真实坐标或扫码导入")
+                                .font(.caption2).foregroundStyle(.orange)
                         }
                     }
                     Spacer()
                     if let res = gcp.residualMeters {
                         Text(String(format: "%.1fcm", res * 100.0))
-                            .font(.caption.weight(.semibold))
-                            .monospacedDigit()
+                            .font(.caption.weight(.semibold)).monospacedDigit()
                             .foregroundStyle(gcp.isOutlier ? .red : .teal)
                     }
-                    Button {
-                        editingGCP = gcp
+                    Button { editingGCP = gcp } label: {
+                        Image(systemName: "pencil.circle").font(.title3).foregroundStyle(.secondary)
+                    }
+                    Button(role: .destructive) {
+                        Task { await viewModel.deleteControlPoint(id: gcp.id) }
                     } label: {
-                        Image(systemName: "pencil.circle")
-                            .font(.title3)
-                            .foregroundStyle(.secondary)
+                        Image(systemName: "trash").font(.caption).foregroundStyle(.red.opacity(0.8))
                     }
                 }
                 .padding(10)
                 .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
-                .onTapGesture {
-                    viewModel.focusOnControlPoint(gcp)
-                }
+                .onTapGesture { viewModel.focusOnControlPoint(gcp) }
             }
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 24)
-    }
-}
-
-struct GCPEditorSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var label: String
-    @State private var latText: String
-    @State private var lonText: String
-    @State private var heightText: String
-    private let original: ControlPoint
-    private let onSave: (ControlPoint) -> Void
-
-    init(point: ControlPoint, onSave: @escaping (ControlPoint) -> Void) {
-        self.original = point
-        self.onSave = onSave
-        self._label = State(initialValue: point.label)
-        self._latText = State(initialValue: point.geodetic.map { String(format: "%.7f", $0.latitude) } ?? "")
-        self._lonText = State(initialValue: point.geodetic.map { String(format: "%.7f", $0.longitude) } ?? "")
-        self._heightText = State(initialValue: point.geodetic.map { String(format: "%.3f", $0.ellipsoidalHeight) } ?? "")
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("标靶信息") {
-                    TextField("控制点名称", text: $label)
-                }
-                Section("真实大地坐标 (WGS84 / CGCS2000)") {
-                    TextField("纬度 Latitude (°)", text: $latText).keyboardType(.decimalPad)
-                    TextField("经度 Longitude (°)", text: $lonText).keyboardType(.decimalPad)
-                    TextField("大地高 Ellipsoidal Height (m)", text: $heightText).keyboardType(.decimalPad)
-                }
-            }
-            .navigationTitle("编辑控制点")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") {
-                        var updated = original
-                        updated.label = label
-                        if let lat = Double(latText), let lon = Double(lonText), let h = Double(heightText) {
-                            updated.geodetic = GeodeticCoordinate(latitude: lat, longitude: lon, ellipsoidalHeight: h)
-                        }
-                        onSave(updated)
-                        dismiss()
-                    }
-                }
-            }
-        }
     }
 }

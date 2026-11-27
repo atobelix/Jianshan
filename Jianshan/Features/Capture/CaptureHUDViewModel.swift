@@ -17,6 +17,7 @@ public final class CaptureHUDViewModel {
     public var thermalLabel: String = "正常"
     public var freeStorageText: String = "—"
     public var rtkFixQuality: RTKFixQuality = .invalid
+    public var detectedTagCount: Int = 0
     public var latestGNSS: GNSSCoordinate?
 
     public let coordinator = ARCaptureCoordinator()
@@ -45,6 +46,7 @@ public final class CaptureHUDViewModel {
                 self.isFocusLocked = telemetry.isFocusLocked
                 self.estimatedOverlap = telemetry.estimatedOverlap
                 self.thermalLabel = Self.describeThermal(telemetry.thermalState)
+                self.detectedTagCount = telemetry.detectedTagIDs.count
             }
         }
         coordinator.onProjectUpdated = { [weak self] updated in
@@ -67,10 +69,14 @@ public final class CaptureHUDViewModel {
         }
     }
 
-    public func stop() {
-        coordinator.stopSession()
+    public func stopAndFlush() async -> TerrainProject {
         gnssTask?.cancel()
-        Task { await gnssSource.disconnect() }
+        await gnssSource.disconnect()
+        if let flushed = await coordinator.stopSessionAndFlush() {
+            self.project = flushed
+            return flushed
+        }
+        return project
     }
 
     public func toggleRecording() {

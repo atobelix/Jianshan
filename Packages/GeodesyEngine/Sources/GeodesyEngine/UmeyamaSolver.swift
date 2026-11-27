@@ -6,6 +6,7 @@ import Accelerate
 
 /// Umeyama (1991) closed-form 7-parameter 3D similarity transformation solver:
 /// Minimizes sum || q_i - (s * R * p_i + t) ||^2 with R in SO(3) (det(R) = +1).
+/// Uses Accelerate LAPACK `dgesvd_` on Apple platforms and a pure-Swift 3x3 Jacobi SVD fallback elsewhere.
 public struct UmeyamaSolver: Sendable {
     public init() {}
 
@@ -18,7 +19,7 @@ public struct UmeyamaSolver: Sendable {
             throw GeodesyError.insufficientControlPoints(minimum: 3)
         }
 
-        // 1. Compute centroids mu_P and mu_Q
+        // 1. Centroids mu_P and mu_Q
         var muP = [0.0, 0.0, 0.0]
         var muQ = [0.0, 0.0, 0.0]
         for i in 0..<n {
@@ -33,7 +34,7 @@ public struct UmeyamaSolver: Sendable {
             muQ[k] *= invN
         }
 
-        // 2. Compute source variance sigma_P^2 and 3x3 cross-covariance matrix Sigma = (1/n) sum (q_i - mu_Q)(p_i - mu_P)^T
+        // 2. Source variance sigma_P^2 and 3x3 cross-covariance matrix Sigma
         var sigmaP2 = 0.0
         var cov = Array(repeating: Array(repeating: 0.0, count: 3), count: 3)
         for i in 0..<n {
@@ -64,18 +65,15 @@ public struct UmeyamaSolver: Sendable {
             }
         }
 
-        // 3. SVD of 3x3 covariance matrix: cov = U * diag(D) * V^T
+        // 3. SVD: cov = U * diag(D) * V^T
         let (u, d, vt) = try computeSVD3x3(cov)
 
         // 4. Reflection handling: ensure R = U * S * V^T has det(R) = +1
-        let detU = determinant3x3(u)
-        let detVt = determinant3x3(vt)
         var sDiag = [1.0, 1.0, 1.0]
-        if detU * detVt < 0.0 {
+        if determinant3x3(u) * determinant3x3(vt) < 0.0 {
             sDiag[2] = -1.0
         }
 
-        // R = U * diag(sDiag) * V^T
         var uScaled = u
         for r in 0..<3 {
             for c in 0..<3 {
@@ -92,29 +90,23 @@ public struct UmeyamaSolver: Sendable {
         }
 
         // 6. Translation t = mu_Q - s * R * mu_P
-        let rMuP = [
-            rotation[0][0] * muP[0] + rotation[0][1] * muP[1] + rotation[0][2] * muP[2],
-            rotation[1][0] * muP[0] + rotation[1][1] * muP[1] + rotation[1][2] * muP[2],
-            rotation[2][0] * muP[0] + rotation[2][1] * muP[1] + rotation[2][2] * muP[2]
-        ]
+        let rMuP = multiplyMatVec(rotation, muP)
         let translation = [
             muQ[0] - scale * rMuP[0],
             muQ[1] - scale * rMuP[1],
             muQ[2] - scale * rMuP[2]
         ]
 
-        // 7. Compute per-point residuals & overall RMSE
+        // 7. Per-point residuals & overall RMSE
         var residuals: [UUID: Double] = [:]
         var sumSqErr = 0.0
         for i in 0..<n {
             let p = sourcePoints[i].point
             let q = targetPoints[i]
-            let rx = rotation[0][0] * p[0] + rotation[0][1] * p[1] + rotation[0][2] * p[2]
-            let ry = rotation[1][0] * p[0] + rotation[1][1] * p[1] + rotation[1][2] * p[2]
-            let rz = rotation[2][0] * p[0] + rotation[2][1] * p[1] + rotation[2][2] * p[2]
-            let ex = q[0] - (scale * rx + translation[0])
-            let ey = q[1] - (scale * ry + translation[1])
-            let ez = q[2] - (scale * rz + translation[2])
+            let rp = multiplyMatVec(rotation, p)
+            let ex = q[0] - (scale * rp[0] + translation[0])
+            let ey = q[1] - (scale * rp[1] + translation[1])
+            let ez = q[2] - (scale * rp[2] + translation[2])
             let sq = ex * ex + ey * ey + ez * ez
             residuals[sourcePoints[i].id] = sqrt(sq)
             sumSqErr += sq
@@ -130,9 +122,27 @@ public struct UmeyamaSolver: Sendable {
         )
     }
 
+    /// Computes a relative scale factor from two points with a known physical baseline distance (e.g. a 1m scale bar).
+    public func solveKnownBaselineScale(
+        pointA: [Double],
+        pointB: [Double],
+        knownDistanceMeters: Double
+    ) throws -> Double {
+        guard pointA.count == 3, pointB.count == 3, knownDistanceMeters > 1e-4 else {
+            throw GeodesyError.invalidCoordinate
+        }
+        let dx = pointB[0] - pointA[0]
+        let dy = pointB[1] - pointA[1]
+        let dz = pointB[2] - pointA[2]
+        let localDist = sqrt(dx * dx + dy * dy + dz * dz)
+        guard localDist > 1e-6 else {
+            throw GeodesyError.degenerateGeometry
+        }
+        return knownDistanceMeters / localDist
+    }
+
     private func computeSVD3x3(_ matrix: [[Double]]) throws -> ([[Double]], [Double], [[Double]]) {
         #if canImport(Accelerate)
-        // LAPACK uses column-major storage
         var a = [Double](repeating: 0.0, count: 9)
         for r in 0..<3 {
             for c in 0..<3 {
@@ -168,8 +178,66 @@ public struct UmeyamaSolver: Sendable {
         }
         return (u, s, vt)
         #else
-        throw GeodesyError.svdFailure(-1)
+        return computeJacobiSVD3x3(matrix)
         #endif
+    }
+
+    /// Pure-Swift 3x3 One-Sided Jacobi SVD (A = U * diag(S) * V^T) for cross-platform determinism.
+    public func computeJacobiSVD3x3(_ matrix: [[Double]]) -> ([[Double]], [Double], [[Double]]) {
+        var b = matrix
+        var v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        let pairs = [(0, 1), (0, 2), (1, 2)]
+
+        for _ in 0..<30 {
+            var converged = true
+            for (p, q) in pairs {
+                var app = 0.0, aqq = 0.0, apq = 0.0
+                for r in 0..<3 {
+                    app += b[r][p] * b[r][p]
+                    aqq += b[r][q] * b[r][q]
+                    apq += b[r][p] * b[r][q]
+                }
+                if abs(apq) > 1e-14 * sqrt(app * aqq) {
+                    converged = false
+                    let tau = (aqq - app) / (2.0 * apq)
+                    let t = (tau >= 0 ? 1.0 : -1.0) / (abs(tau) + sqrt(1.0 + tau * tau))
+                    let c = 1.0 / sqrt(1.0 + t * t)
+                    let s = t * c
+                    for r in 0..<3 {
+                        let bp = b[r][p], bq = b[r][q]
+                        b[r][p] = c * bp - s * bq
+                        b[r][q] = s * bp + c * bq
+                        let vp = v[r][p], vq = v[r][q]
+                        v[r][p] = c * vp - s * vq
+                        v[r][q] = s * vp + c * vq
+                    }
+                }
+            }
+            if converged { break }
+        }
+
+        var singularValues = [0.0, 0.0, 0.0]
+        var u = Array(repeating: Array(repeating: 0.0, count: 3), count: 3)
+        for col in 0..<3 {
+            let norm = sqrt(b[0][col] * b[0][col] + b[1][col] * b[1][col] + b[2][col] * b[2][col])
+            singularValues[col] = norm
+            if norm > 1e-14 {
+                for r in 0..<3 { u[r][col] = b[r][col] / norm }
+            }
+        }
+
+        // Sort singular values descending
+        let order = [0, 1, 2].sorted { singularValues[$0] > singularValues[$1] }
+        let sortedS = order.map { singularValues[$0] }
+        var sortedU = Array(repeating: Array(repeating: 0.0, count: 3), count: 3)
+        var sortedVt = Array(repeating: Array(repeating: 0.0, count: 3), count: 3)
+        for (newCol, oldCol) in order.enumerated() {
+            for r in 0..<3 {
+                sortedU[r][newCol] = u[r][oldCol]
+                sortedVt[newCol][r] = v[r][oldCol]
+            }
+        }
+        return (sortedU, sortedS, sortedVt)
     }
 
     private func determinant3x3(_ m: [[Double]]) -> Double {
@@ -186,5 +254,13 @@ public struct UmeyamaSolver: Sendable {
             }
         }
         return res
+    }
+
+    private func multiplyMatVec(_ m: [[Double]], _ v: [Double]) -> [Double] {
+        [
+            m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+            m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+            m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2]
+        ]
     }
 }

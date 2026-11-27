@@ -1,13 +1,16 @@
 import SwiftUI
+import SwiftData
+import UIKit
 import JianshanDomain
 
 public struct ProjectHubView: View {
+    @Environment(\.modelContext) private var modelContext
     let container: DIContainer
     @State private var viewModel: ProjectHubViewModel
     @State private var activeCaptureProject: TerrainProject?
     @State private var activeStudioProject: TerrainProject?
-    @State private var showingNewProjectAlert = false
-    @State private var newProjectName = ""
+    @State private var showingNewProjectSheet = false
+    @State private var showingSettingsSheet = false
 
     private let columns = [
         GridItem(.adaptive(minimum: 165, maximum: 240), spacing: 16)
@@ -17,7 +20,7 @@ public struct ProjectHubView: View {
         self.container = container
         self._viewModel = State(initialValue: ProjectHubViewModel(
             projectStore: container.projectStore,
-            defaultCRS: container.configuration.defaultCRS
+            synchronizer: container.indexSynchronizer
         ))
     }
 
@@ -35,10 +38,11 @@ public struct ProjectHubView: View {
                             ForEach(viewModel.projects) { project in
                                 ProjectCardView(
                                     project: project,
+                                    thumbnailURL: viewModel.thumbnailPaths[project.id],
                                     onOpenStudio: { activeStudioProject = project },
                                     onResumeCapture: { activeCaptureProject = project },
                                     onClearCache: { Task { await viewModel.clearCache(for: project) } },
-                                    onDelete: { Task { await viewModel.deleteProject(project) } }
+                                    onDelete: { Task { await viewModel.deleteProject(project, modelContext: modelContext) } }
                                 )
                             }
                         }
@@ -48,10 +52,8 @@ public struct ProjectHubView: View {
                     }
                 }
 
-                // Bottom-left primary floating "新建扫描" button (HIG glassmorphism capsule)
                 Button {
-                    newProjectName = ""
-                    showingNewProjectAlert = true
+                    showingNewProjectSheet = true
                 } label: {
                     Label("新建扫描", systemImage: "viewfinder.circle.fill")
                         .font(.headline)
@@ -71,29 +73,38 @@ public struct ProjectHubView: View {
             .navigationTitle("见山")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task { await viewModel.loadProjects() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                }
-            }
-            .task {
-                await viewModel.loadProjects()
-            }
-            .alert("新建地形扫描项目", isPresented: $showingNewProjectAlert) {
-                TextField("项目名称（留空自动命名）", text: $newProjectName)
-                Button("取消", role: .cancel) {}
-                Button("开始采集") {
-                    Task {
-                        if let created = await viewModel.createNewProject(name: newProjectName) {
-                            activeCaptureProject = created
+                    HStack(spacing: 14) {
+                        Button {
+                            showingSettingsSheet = true
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                        }
+                        Button {
+                            Task { await viewModel.loadProjects(modelContext: modelContext) }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
                         }
                     }
                 }
             }
+            .task {
+                await viewModel.loadProjects(modelContext: modelContext)
+            }
+            .sheet(isPresented: $showingSettingsSheet) {
+                RTKSettingsSheet(config: container.configuration)
+            }
+            .sheet(isPresented: $showingNewProjectSheet) {
+                NewProjectSheet { name, crs in
+                    Task {
+                        if let created = await viewModel.createNewProject(name: name, crs: crs, modelContext: modelContext) {
+                            activeCaptureProject = created
+                        }
+                    }
+                }
+                .presentationDetents([.medium])
+            }
             .fullScreenCover(item: $activeCaptureProject, onDismiss: {
-                Task { await viewModel.loadProjects() }
+                Task { await viewModel.loadProjects(modelContext: modelContext) }
             }) { project in
                 CaptureHUDView(
                     container: container,
@@ -105,7 +116,7 @@ public struct ProjectHubView: View {
                 )
             }
             .fullScreenCover(item: $activeStudioProject, onDismiss: {
-                Task { await viewModel.loadProjects() }
+                Task { await viewModel.loadProjects(modelContext: modelContext) }
             }) { project in
                 ModelStudioView(container: container, project: project)
             }
@@ -130,8 +141,53 @@ public struct ProjectHubView: View {
     }
 }
 
+struct NewProjectSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var useCGCS2000 = true
+    @State private var zone = 39
+    @State private var isNorthern = true
+    let onCreate: (String, CoordinateReferenceSystem) -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("项目名称") {
+                    TextField("留空自动按时间命名", text: $name)
+                }
+                Section("目标工程坐标系") {
+                    Picker("基准", selection: $useCGCS2000) {
+                        Text("CGCS2000 3°带高斯-克吕格").tag(true)
+                        Text("WGS84 / UTM 投影").tag(false)
+                    }
+                    Stepper("投影带号：\(zone)", value: $zone, in: useCGCS2000 ? 25...45 : 1...60)
+                    if !useCGCS2000 {
+                        Toggle("北半球 (N)", isOn: $isNorthern)
+                    }
+                }
+            }
+            .navigationTitle("新建扫描项目")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("开始采集") {
+                        let crs: CoordinateReferenceSystem = useCGCS2000
+                            ? .cgcs2000GaussKruger3(zone: zone)
+                            : .wgs84UTM(zone: zone, isNorthern: isNorthern)
+                        onCreate(name, crs)
+                        dismiss()
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct ProjectCardView: View {
     let project: TerrainProject
+    let thumbnailURL: URL?
     let onOpenStudio: () -> Void
     let onResumeCapture: () -> Void
     let onClearCache: () -> Void
@@ -141,20 +197,26 @@ struct ProjectCardView: View {
         Button(action: onOpenStudio) {
             VStack(alignment: .leading, spacing: 10) {
                 ZStack(alignment: .topTrailing) {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(
+                    Group {
+                        if let thumbnailURL, let uiImage = UIImage(contentsOfFile: thumbnailURL.path) {
+                            Image(uiImage: uiImage)
+                                .resizable()
+                                .scaledToFill()
+                        } else {
                             LinearGradient(
                                 colors: [Color(red: 0.10, green: 0.24, blue: 0.34), Color(red: 0.14, green: 0.33, blue: 0.26)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
-                        )
-                        .frame(height: 112)
-                        .overlay {
-                            Image(systemName: "map.fill")
-                                .font(.system(size: 32))
-                                .foregroundStyle(.white.opacity(0.28))
+                            .overlay {
+                                Image(systemName: "map.fill")
+                                    .font(.system(size: 32))
+                                    .foregroundStyle(.white.opacity(0.28))
+                            }
                         }
+                    }
+                    .frame(height: 112)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
 
                     Text(project.accuracyStatus.badgeText)
                         .font(.caption2.weight(.semibold))

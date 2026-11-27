@@ -4,14 +4,17 @@ import JianshanDomain
 import UIKit
 #endif
 
-/// Exporters for engineering deliverables: LAS 1.2 binary point cloud, DXF contours, and PDF accuracy report.
+/// Exporters for engineering deliverables: LAS 1.2 binary point cloud, DXF contours,
+/// calibrated OBJ mesh, USDZ copy, and PDF accuracy report.
 public struct TerrainExporters: Sendable {
+    private let meshIO = TerrainMeshIO()
+
     public init() {}
 
     /// Writes a standard LAS 1.2 binary file (Point Data Record Format 0, 20 bytes/point).
     public func exportLAS12(points: [[Double]], to outputURL: URL) throws -> URL {
         guard !points.isEmpty else {
-            throw NSError(domain: "Jianshan.Export", code: 1, userInfo: [NSLocalizedDescriptionKey: "没有可导出的点云数据"])
+            throw NSError(domain: "Jianshan.Export", code: 1, userInfo: [NSLocalizedDescriptionKey: "当前项目尚无点云或网格顶点可供导出，请先完成扫描或重建。"])
         }
 
         let xs = points.map { $0[0] }
@@ -55,14 +58,13 @@ public struct TerrainExporters: Sendable {
         appendUInt16(20)  // Point Data Record Length
         appendUInt32(UInt32(points.count))
         appendUInt32(UInt32(points.count))
-        for _ in 0..<4 { appendUInt32(0) } // Number of points by return 2..5
+        for _ in 0..<4 { appendUInt32(0) }
         appendDouble(scale); appendDouble(scale); appendDouble(scale)
         appendDouble(minX); appendDouble(minY); appendDouble(minZ)
         appendDouble(maxX); appendDouble(minX)
         appendDouble(maxY); appendDouble(minY)
         appendDouble(maxZ); appendDouble(minZ)
 
-        // Point Data Records (Format 0)
         for p in points {
             let xi = Int32(((p[0] - minX) / scale).rounded())
             let yi = Int32(((p[1] - minY) / scale).rounded())
@@ -70,20 +72,36 @@ public struct TerrainExporters: Sendable {
             appendInt32(xi)
             appendInt32(yi)
             appendInt32(zi)
-            appendUInt16(0) // Intensity
-            data.append(0b0000_1001) // Return 1 of 1
-            data.append(2) // Ground classification (ASPRS class 2)
-            data.append(0) // Scan angle rank
-            data.append(0) // User data
-            appendUInt16(0) // Point source ID
+            appendUInt16(0)
+            data.append(0b0000_1001)
+            data.append(2) // ASPRS Ground class
+            data.append(0)
+            data.append(0)
+            appendUInt16(0)
         }
 
         try data.write(to: outputURL, options: .atomic)
         return outputURL
     }
 
-    /// Exports 3D contour polylines in minimal AutoCAD ASCII DXF format.
-    public func exportDXFContours(polylines: [(elevation: Double, vertices: [(Double, Double)])], to outputURL: URL) throws -> URL {
+    /// Exports real contour polylines extracted from `mesh` into AutoCAD ASCII DXF format.
+    public func exportDXFContours(
+        from mesh: TerrainMesh,
+        interval: Double,
+        elevationAxis: Int = 2,
+        to outputURL: URL
+    ) throws -> URL {
+        let polylines = meshIO.extractContours(from: mesh, interval: interval, elevationAxis: elevationAxis)
+        guard !polylines.isEmpty else {
+            throw NSError(domain: "Jianshan.Export", code: 2, userInfo: [NSLocalizedDescriptionKey: "当前网格高差不足以按 \(interval)m 等高距生成等高线，请调小等高距或先完成建模。"])
+        }
+        return try exportDXFPolylines(polylines, to: outputURL)
+    }
+
+    public func exportDXFPolylines(
+        _ polylines: [(elevation: Double, vertices: [(Double, Double)])],
+        to outputURL: URL
+    ) throws -> URL {
         var lines: [String] = [
             "0", "SECTION",
             "2", "ENTITIES"
@@ -112,7 +130,15 @@ public struct TerrainExporters: Sendable {
         return outputURL
     }
 
-    /// Generates an engineering accuracy report (PDF on iOS, plain text fallback otherwise).
+    public func exportOBJ(mesh: TerrainMesh, to outputURL: URL) throws -> URL {
+        guard !mesh.vertices.isEmpty else {
+            throw NSError(domain: "Jianshan.Export", code: 3, userInfo: [NSLocalizedDescriptionKey: "当前项目没有可导出的三维网格。"])
+        }
+        try meshIO.writeOBJ(mesh, to: outputURL)
+        return outputURL
+    }
+
+    /// Generates an engineering accuracy report (PDF on iOS, plain text on non-UIKit test hosts).
     public func exportAccuracyReport(
         project: TerrainProject,
         calibration: CalibrationRecord,
@@ -145,7 +171,7 @@ public struct TerrainExporters: Sendable {
         }
 
         #if canImport(UIKit)
-        let pageRect = CGRect(x: 0, y: 0, width: 595, height: 842) // A4
+        let pageRect = CGRect(x: 0, y: 0, width: 595, height: 842)
         let renderer = UIGraphicsPDFRenderer(bounds: pageRect)
         let pdfData = renderer.pdfData { ctx in
             ctx.beginPage()

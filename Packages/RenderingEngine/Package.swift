@@ -10,12 +10,13 @@ let package = Package(
         .library(name: "RenderingEngine", targets: ["RenderingEngine"])
     ],
     dependencies: [
-        .package(path: "../JianshanDomain")
+        .package(path: "../JianshanDomain"),
+        .package(path: "../ProjectStorage")
     ],
     targets: [
         .target(
             name: "RenderingEngine",
-            dependencies: ["JianshanDomain"],
+            dependencies: ["JianshanDomain", "ProjectStorage"],
             path: "Sources/RenderingEngine"
         )
     ]

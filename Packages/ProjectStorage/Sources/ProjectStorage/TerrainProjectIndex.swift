@@ -22,4 +22,36 @@ public final class TerrainProjectIndex {
         self.frameCount = project.frameCount
         self.accuracyBadge = project.accuracyStatus.badgeText
     }
+
+    public func update(from project: TerrainProject) {
+        self.name = project.name
+        self.bundleFolderName = project.bundleFolderName
+        self.updatedAt = project.updatedAt
+        self.frameCount = project.frameCount
+        self.accuracyBadge = project.accuracyStatus.badgeText
+    }
+}
+
+/// Keeps SwiftData `TerrainProjectIndex` strictly synchronized with the `.terrainproj` bundle store.
+@MainActor
+public struct ProjectIndexSynchronizer {
+    public init() {}
+
+    public func sync(projects: [TerrainProject], into context: ModelContext) {
+        let existing = (try? context.fetch(FetchDescriptor<TerrainProjectIndex>())) ?? []
+        var byID = Dictionary(uniqueKeysWithValues: existing.map { ($0.projectID, $0) })
+        let activeIDs = Set(projects.map(\.id))
+
+        for project in projects {
+            if let entry = byID[project.id] {
+                entry.update(from: project)
+            } else {
+                context.insert(TerrainProjectIndex(from: project))
+            }
+        }
+        for entry in existing where !activeIDs.contains(entry.projectID) {
+            context.delete(entry)
+        }
+        try? context.save()
+    }
 }

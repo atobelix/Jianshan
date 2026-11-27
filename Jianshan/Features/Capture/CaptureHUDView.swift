@@ -5,12 +5,12 @@ import JianshanDomain
 import CaptureEngine
 
 struct ARCameraContainerView: UIViewRepresentable {
-    let session: ARSession
+    let coordinator: ARCaptureCoordinator
 
     func makeUIView(context: Context) -> ARView {
         let view = ARView(frame: .zero)
-        view.session = session
         view.debugOptions = [.showFeaturePoints]
+        coordinator.attachARView(view)
         return view
     }
 
@@ -31,7 +31,7 @@ public struct CaptureHUDView: View {
         self._viewModel = State(initialValue: CaptureHUDViewModel(
             project: project,
             projectStore: container.projectStore,
-            gnssSource: container.gnssSource
+            gnssSource: container.makeGNSSSource()
         ))
         self.showRTKCapsule = container.configuration.showRTKStatusCapsule
         self.onFinishToStudio = onFinishToStudio
@@ -39,12 +39,22 @@ public struct CaptureHUDView: View {
 
     public var body: some View {
         ZStack {
-            ARCameraContainerView(session: viewModel.coordinator.session)
+            ARCameraContainerView(coordinator: viewModel.coordinator)
                 .ignoresSafeArea()
 
             VStack {
                 topStatusBar
                 Spacer()
+                if viewModel.detectedTagCount > 0 {
+                    Label("已自动识别 \(viewModel.detectedTagCount) 个 AprilTag 标靶", systemImage: "qrcode.viewfinder")
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.teal)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.bottom, 6)
+                }
                 if let warning = viewModel.warning {
                     qualityWarningPill(warning)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -56,15 +66,16 @@ public struct CaptureHUDView: View {
             .padding(.vertical, 12)
         }
         .onAppear { viewModel.start() }
-        .onDisappear { viewModel.stop() }
         .animation(.easeInOut(duration: 0.2), value: viewModel.warning)
     }
 
     private var topStatusBar: some View {
         HStack(spacing: 10) {
             Button {
-                viewModel.stop()
-                dismiss()
+                Task {
+                    _ = await viewModel.stopAndFlush()
+                    dismiss()
+                }
             } label: {
                 Image(systemName: "xmark")
                     .font(.headline)
@@ -102,8 +113,10 @@ public struct CaptureHUDView: View {
             }
 
             Button("完成") {
-                viewModel.stop()
-                onFinishToStudio(viewModel.project)
+                Task {
+                    let flushed = await viewModel.stopAndFlush()
+                    onFinishToStudio(flushed)
+                }
             }
             .font(.subheadline.weight(.semibold))
             .padding(.horizontal, 14)
@@ -134,7 +147,6 @@ public struct CaptureHUDView: View {
 
     private var bottomControlDock: some View {
         HStack(alignment: .center) {
-            // Left: Preview mode switch & intrinsic lock
             VStack(alignment: .leading, spacing: 8) {
                 Button {
                     let next: CapturePreviewMode = viewModel.previewMode == .qualityCheckOnly
@@ -162,7 +174,6 @@ public struct CaptureHUDView: View {
 
             Spacer()
 
-            // Center: Main shutter button + Auto/Manual switch
             VStack(spacing: 8) {
                 Button {
                     if viewModel.isAutoCapture {
@@ -200,7 +211,6 @@ public struct CaptureHUDView: View {
 
             Spacer()
 
-            // Right: Overlap coverage gauge
             VStack(alignment: .trailing, spacing: 6) {
                 let pct = Int(viewModel.estimatedOverlap * 100)
                 HStack(spacing: 6) {

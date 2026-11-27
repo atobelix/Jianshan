@@ -8,9 +8,7 @@ struct JianshanApp: App {
     @State private var container = DIContainer()
 
     init() {
-        ObjectCaptureReconstructor.registerBackgroundTask {
-            // Background processing hook for iOS BGProcessingTask
-        }
+        ObjectCaptureReconstructor.registerBackgroundTask()
     }
 
     var body: some Scene {
