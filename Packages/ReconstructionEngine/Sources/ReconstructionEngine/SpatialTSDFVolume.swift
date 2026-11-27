@@ -98,23 +98,29 @@ public final class SpatialTSDFVolume: @unchecked Sendable {
                 }
             }
 
-            // 2. Sparse free-space carving: sample 2 points in front of the surface to erode false ghost voxels
-            if rayLen > trunc * 2.5 {
-                for frac in [0.45 as Float, 0.72 as Float] {
-                    let freePos = cameraPosition + dir * (rayLen * frac)
+            // 2. Ray-marched free-space carving: step along the viewing ray in front of the
+            // surface band and erode any already-allocated ghost voxels (zero new allocations).
+            let carveEnd = rayLen - trunc * 1.15
+            if carveEnd > 0.25 {
+                let carveStart = max(0.25, rayLen * 0.15)
+                let carveStep = max(voxelSize * 0.9, (carveEnd - carveStart) / 36.0)
+                var dist = carveStart
+                while dist < carveEnd {
+                    let freePos = cameraPosition + dir * dist
                     let freeKey = VoxelKey(
                         Int32(floor(freePos.x * invVoxel)),
                         Int32(floor(freePos.y * invVoxel)),
                         Int32(floor(freePos.z * invVoxel))
                     )
-                    if var ghost = voxels[freeKey], ghost.tsdf < 0.2 {
-                        // Push ghost voxel toward positive free space
-                        let carveW = frameWeight * 0.65
-                        let totalW = ghost.weight + carveW
+                    if var ghost = voxels[freeKey], ghost.tsdf < 0.75 {
+                        // Push transient ghost voxel decisively into positive free space
+                        let carveW = frameWeight * 0.75
+                        let totalW = min(ghost.weight + carveW, 50.0)
                         ghost.tsdf = (ghost.tsdf * ghost.weight + 1.0 * carveW) / totalW
                         ghost.weight = totalW
                         voxels[freeKey] = ghost
                     }
+                    dist += carveStep
                 }
             }
         }
