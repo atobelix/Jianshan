@@ -28,3 +28,7 @@ DerivedData/
 
 # Local upload & packaging notes
 上传流程.md
+侧载指南.md
+
+# Local build artifacts (downloaded IPA, installers, logs)
+dist/
