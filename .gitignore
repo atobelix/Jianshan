@@ -1,0 +1,27 @@
+# Xcode & SwiftPM
+.DS_Store
+build/
+DerivedData/
+.build/
+.swiftpm/
+*.xcodeproj/project.xcworkspace/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xccheckout
+*.moved-aside
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Terrain project runtime outputs
+*.terrainproj/
+!Resources/MockData/*
+
+# Local secrets
+*.p12
+*.mobileprovision

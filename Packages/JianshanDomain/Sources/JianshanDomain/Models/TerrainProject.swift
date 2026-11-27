@@ -1,0 +1,121 @@
+import Foundation
+
+public enum AccuracyStatus: Codable, Sendable, Equatable, Hashable {
+    case uncalibrated
+    case relativeScale(scaleUncertaintyPercent: Double)
+    case absoluteElevation(rmseMeters: Double)
+
+    public var badgeText: String {
+        switch self {
+        case .uncalibrated:
+            return "未配准"
+        case .relativeScale:
+            return "相对比例尺"
+        case .absoluteElevation(let rmse):
+            let cm = rmse * 100.0
+            return String(format: "绝对高程 ±%.1fcm", cm)
+        }
+    }
+}
+
+public enum CoordinateReferenceSystem: Codable, Sendable, Equatable, Hashable {
+    case wgs84UTM(zone: Int, isNorthern: Bool)
+    case cgcs2000GaussKruger3(zone: Int)
+
+    public var epsgCode: Int {
+        switch self {
+        case .wgs84UTM(let zone, let isNorthern):
+            return (isNorthern ? 32600 : 32700) + zone
+        case .cgcs2000GaussKruger3(let zone):
+            return 4513 + max(0, zone - 25)
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .wgs84UTM(let zone, let isNorthern):
+            return "WGS84 / UTM \(zone)\(isNorthern ? "N" : "S") (EPSG:\(epsgCode))"
+        case .cgcs2000GaussKruger3(let zone):
+            return "CGCS2000 / 3°带 \(zone) (EPSG:\(epsgCode))"
+        }
+    }
+}
+
+public enum ReconstructionQuality: String, Codable, Sendable, CaseIterable, Identifiable {
+    case preview
+    case standard
+    case high
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .preview: return "预览"
+        case .standard: return "标准"
+        case .high: return "高精度"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .preview: return "快速验证覆盖范围"
+        case .standard: return "均衡速度与细节"
+        case .high: return "全分辨率网格重建"
+        }
+    }
+}
+
+public struct TerrainProject: Identifiable, Codable, Sendable, Equatable {
+    public let id: UUID
+    public var name: String
+    public var createdAt: Date
+    public var updatedAt: Date
+    public var frameCount: Int
+    public var accuracyStatus: AccuracyStatus
+    public var crs: CoordinateReferenceSystem
+    public var bundleFolderName: String
+    public var rawModelRelativePath: String?
+    public var calibratedModelRelativePath: String?
+    public var previewCloudRelativePath: String?
+    public var thumbnailRelativePath: String?
+    public var elevationMin: Double?
+    public var elevationMax: Double?
+    public var rawCacheBytes: Int64
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date(),
+        frameCount: Int = 0,
+        accuracyStatus: AccuracyStatus = .uncalibrated,
+        crs: CoordinateReferenceSystem = .cgcs2000GaussKruger3(zone: 39),
+        bundleFolderName: String? = nil,
+        rawModelRelativePath: String? = nil,
+        calibratedModelRelativePath: String? = nil,
+        previewCloudRelativePath: String? = nil,
+        thumbnailRelativePath: String? = nil,
+        elevationMin: Double? = nil,
+        elevationMax: Double? = nil,
+        rawCacheBytes: Int64 = 0
+    ) {
+        self.id = id
+        self.name = name
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.frameCount = frameCount
+        self.accuracyStatus = accuracyStatus
+        self.crs = crs
+        let safePrefix = name
+            .replacingOccurrences(of: " ", with: "_")
+            .replacingOccurrences(of: "/", with: "-")
+        self.bundleFolderName = bundleFolderName ?? "\(safePrefix)_\(id.uuidString.prefix(8)).terrainproj"
+        self.rawModelRelativePath = rawModelRelativePath
+        self.calibratedModelRelativePath = calibratedModelRelativePath
+        self.previewCloudRelativePath = previewCloudRelativePath
+        self.thumbnailRelativePath = thumbnailRelativePath
+        self.elevationMin = elevationMin
+        self.elevationMax = elevationMax
+        self.rawCacheBytes = rawCacheBytes
+    }
+}
