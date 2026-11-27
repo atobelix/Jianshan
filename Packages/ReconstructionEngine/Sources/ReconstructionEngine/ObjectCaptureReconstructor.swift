@@ -118,12 +118,8 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
                 config.featureSensitivity = .high
 
                 let session = try PhotogrammetrySession(input: inputFramesDirectory, configuration: config)
-                let detail: PhotogrammetrySession.Request.Detail
-                switch quality {
-                case .preview: detail = .reduced
-                case .standard: detail = .medium
-                case .high: detail = .full
-                }
+                // iOS RealityKit PhotogrammetrySession supports `.reduced` on-device detail level
+                let detail: PhotogrammetrySession.Request.Detail = .reduced
 
                 try session.process(requests: [.modelFile(url: outputModelURL, detail: detail)])
 
