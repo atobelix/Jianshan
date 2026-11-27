@@ -1,6 +1,5 @@
 import Foundation
 import Observation
-import simd
 import JianshanDomain
 import GeodesyEngine
 import RenderingEngine
@@ -17,19 +16,13 @@ public enum StudioInteractionMode: String, CaseIterable, Identifiable {
 @MainActor
 @Observable
 public final class ModelStudioViewModel {
-    public enum SheetTab: String, CaseIterable, Identifiable {
-        case reconstruction = "三维重建"
-        case calibration = "控制点 (GCP)"
-
-        public var id: String { rawValue }
-    }
-
     public var project: TerrainProject
-    public var selectedTab: SheetTab = .reconstruction
+    public var renderMode: TerrainRenderMode = .realColor
     public var interactionMode: StudioInteractionMode = .probe
     public var selectedQuality: ReconstructionQuality = .standard
     public var reconstructionProgress: ReconstructionProgress?
     public var isReconstructing = false
+    public var hasReconstructedMesh = false
 
     public var calibration = CalibrationRecord()
     public var latestProbe: ElevationProbeReading?
@@ -65,8 +58,11 @@ public final class ModelStudioViewModel {
                 sceneController.setCalibrationTransform(transform)
             }
             await loadBestAvailableModel()
+            sceneController.setRenderMode(renderMode)
             sceneController.renderControlPointPins(calibration.controlPoints)
-            startGNSSListener()
+            if container.configuration.gnssSourceKind != .manual {
+                startGNSSListener()
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -92,24 +88,38 @@ public final class ModelStudioViewModel {
 
     private func loadBestAvailableModel() async {
         let bundle = await container.projectStore.projectBundleURL(for: project)
-        let candidates = [
+        let reconstructedCandidates = [
             project.calibratedModelRelativePath,
-            project.rawModelRelativePath,
-            project.previewCloudRelativePath
+            project.rawModelRelativePath
         ].compactMap { $0 }
 
-        for rel in candidates {
+        for rel in reconstructedCandidates {
             let url = bundle.appendingPathComponent(rel)
             if FileManager.default.fileExists(atPath: url.path) {
                 sceneController.loadModel(at: url)
+                hasReconstructedMesh = sceneController.hasLoadedModel
                 return
             }
         }
+
+        // Only sparse preview cloud exists -> show cloud preview and allow 1-tap reconstruction
+        if let previewRel = project.previewCloudRelativePath {
+            let url = bundle.appendingPathComponent(previewRel)
+            if FileManager.default.fileExists(atPath: url.path) {
+                sceneController.loadModel(at: url)
+            }
+        }
+        hasReconstructedMesh = false
+    }
+
+    public func setRenderMode(_ mode: TerrainRenderMode) {
+        self.renderMode = mode
+        sceneController.setRenderMode(mode)
     }
 
     public func handleCanvasTap(at screenPoint: CGPoint) {
+        guard !isReconstructing else { return }
         guard let reading = sceneController.probeElevation(at: screenPoint) else {
-            statusMessage = "未拾取到地形表面，请点击模型区域。"
             return
         }
 
@@ -118,16 +128,16 @@ public final class ModelStudioViewModel {
             latestProbe = reading
         case .pickGCP:
             let nextIdx = calibration.controlPoints.count + 1
-            let gcp = ControlPoint(
+            pendingNewGCP = ControlPoint(
                 label: "GCP-\(nextIdx)",
                 localPosition: reading.localPoint,
                 source: .manual
             )
-            pendingNewGCP = gcp
+            interactionMode = .probe
         case .scaleBar:
             scaleBarPoints.append(reading.localPoint)
             if scaleBarPoints.count == 1 {
-                statusMessage = "已选取标尺起点，请点击标尺终点。"
+                statusMessage = "已选起点，请点击标尺终点"
             } else if scaleBarPoints.count >= 2 {
                 showingScaleBarPrompt = true
             }
@@ -136,7 +146,10 @@ public final class ModelStudioViewModel {
 
     public func applyKnownScaleBar(distanceMeters: Double) async {
         guard scaleBarPoints.count >= 2 else { return }
-        defer { scaleBarPoints.removeAll() }
+        defer {
+            scaleBarPoints.removeAll()
+            interactionMode = .probe
+        }
         do {
             let factor = try umeyama.solveKnownBaselineScale(
                 pointA: scaleBarPoints[0],
@@ -148,25 +161,7 @@ public final class ModelStudioViewModel {
             updated.updatedAt = Date()
             try await container.projectStore.saveProject(updated)
             self.project = updated
-            statusMessage = String(format: "已知标尺定标完成，比例尺系数 s = %.4f", factor)
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    public func autoLevelWithIMUGravity() async {
-        do {
-            let keyframes = try await container.projectStore.loadKeyframes(for: project)
-            guard !keyframes.isEmpty else {
-                statusMessage = "未找到采集姿态记录（poses.jsonl）。"
-                return
-            }
-            var sum = SIMD3<Float>(0, 0, 0)
-            for kf in keyframes where kf.gravityVector.count == 3 {
-                sum += SIMD3<Float>(kf.gravityVector[0], kf.gravityVector[1], kf.gravityVector[2])
-            }
-            sceneController.alignToGravity(sum / Float(keyframes.count))
-            statusMessage = "已按 \(keyframes.count) 帧 IMU 重力均值自动拉平地形。"
+            statusMessage = String(format: "比例尺定标完成 (s = %.3f)", factor)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -176,6 +171,7 @@ public final class ModelStudioViewModel {
         guard !isReconstructing else { return }
         isReconstructing = true
         errorMessage = nil
+        statusMessage = nil
 
         reconTask = Task {
             let stream = await container.reconstructUseCase.execute(
@@ -185,13 +181,21 @@ public final class ModelStudioViewModel {
             do {
                 for try await progress in stream {
                     self.reconstructionProgress = progress
+                    // Stream intermediate 3D meshes live to the viewport during iterative smoothing!
+                    if let previewMesh = progress.previewMesh {
+                        self.sceneController.updatePreviewMesh(previewMesh)
+                        self.sceneController.setRenderMode(self.renderMode)
+                    }
                     if let outputURL = progress.outputModelURL {
                         var updated = self.project
                         updated.rawModelRelativePath = "reconstruction/\(outputURL.lastPathComponent)"
                         updated.updatedAt = Date()
                         try? await self.container.projectStore.saveProject(updated)
                         self.project = updated
-                        self.sceneController.loadModel(at: outputURL)
+                        if progress.previewMesh == nil {
+                            self.sceneController.loadModel(at: outputURL)
+                        }
+                        self.hasReconstructedMesh = true
                     }
                 }
             } catch {
@@ -242,7 +246,6 @@ public final class ModelStudioViewModel {
             self.sceneController.setCalibrationTransform(updatedRecord.transform)
             self.sceneController.renderControlPointPins(updatedRecord.controlPoints)
 
-            // Apply 7-parameter transform globally to mesh vertices and persist `model_calibrated.ply`
             if let transform = updatedRecord.transform, let rawMesh = try await loadCurrentRawMesh() {
                 let calibratedMesh = rawMesh.applying(transform)
                 let bundle = await container.projectStore.projectBundleURL(for: finalProject)
@@ -265,7 +268,7 @@ public final class ModelStudioViewModel {
 
             self.project = finalProject
             if let rmse = updatedRecord.transform?.rmseMeters {
-                statusMessage = String(format: "配准解算完成，整体 RMSE = %.2f cm", rmse * 100.0)
+                statusMessage = String(format: "配准完成，RMSE = %.2f cm", rmse * 100.0)
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -293,12 +296,12 @@ public final class ModelStudioViewModel {
             switch format {
             case .las:
                 guard let mesh = try await loadBestMeshForExport() else {
-                    throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到可导出的点云或模型文件，请先完成扫描与重建。"])
+                    throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到可导出的点云或模型文件。"])
                 }
                 exportedFileURL = try container.exporters.exportLAS12(points: mesh.vertices, to: outURL)
             case .dxf:
                 guard let mesh = try await loadBestMeshForExport() else {
-                    throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到可提取等高线的三维网格，请先完成重建。"])
+                    throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到可提取等高线的三维网格。"])
                 }
                 let elevAxis = project.calibratedModelRelativePath != nil ? 2 : 1
                 exportedFileURL = try container.exporters.exportDXFContours(
@@ -314,7 +317,7 @@ public final class ModelStudioViewModel {
                 exportedFileURL = try container.exporters.exportOBJ(mesh: mesh, to: outURL)
             case .usdz:
                 guard let rel = project.rawModelRelativePath, rel.hasSuffix(".usdz") else {
-                    throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "当前项目尚未生成 USDZ 模型，请先在真机上执行 Object Capture 重建。"])
+                    throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "当前项目尚未生成 USDZ 模型。"])
                 }
                 let srcURL = bundle.appendingPathComponent(rel)
                 try? FileManager.default.removeItem(at: outURL)
@@ -327,7 +330,7 @@ public final class ModelStudioViewModel {
                     to: outURL
                 )
             }
-            statusMessage = "已生成导出文件：\(filename)"
+            statusMessage = "已导出：\(filename)"
         } catch {
             errorMessage = error.localizedDescription
         }

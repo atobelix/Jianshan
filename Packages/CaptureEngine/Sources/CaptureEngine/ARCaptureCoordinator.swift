@@ -14,23 +14,21 @@ public struct CaptureTelemetry: Sendable {
     public var estimatedOverlap: Double
     public var thermalState: ProcessInfo.ThermalState
     public var detectedTagIDs: [Int]
-    public var sparsePointCount: Int
+    public var verifiedPointCount: Int
+    public var coverageAreaSqMeters: Double
 }
 
-/// Manages ARWorldTrackingConfiguration, camera intrinsic locking, IMU motion monitoring,
-/// live 3D camera frustum cones (green/yellow by overlap), sparse feature point preview,
-/// AprilTag 36h11 detection with haptics, and incremental disk persistence.
+/// Manages ARWorldTrackingConfiguration, automatic camera intrinsic locking on capture start,
+/// multi-view cross-validated RGB feature point tracking (without cluttering camera frustum cones),
+/// AprilTag 36h11 detection, and incremental disk persistence.
 public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked Sendable {
     public let session = ARSession()
     public var onTelemetryUpdate: (@Sendable (CaptureTelemetry) -> Void)?
     public var onProjectUpdated: (@Sendable (TerrainProject) -> Void)?
 
     private weak var attachedARView: ARView?
-    private let overlayAnchor = AnchorEntity(world: .zero)
-    private let frustumContainer = Entity()
-    private let sparseCloudContainer = Entity()
-
     private let filter = KeyframeFilter()
+    private let pointTracker = FeaturePointTracker(minObservations: 3, maxStdDevMeters: 0.06)
     private let tagDetector: any FiducialTargetDetector = VisionAprilTagDetector()
     private let motionManager = CMMotionManager()
     private let impactCapture = UIImpactFeedbackGenerator(style: .light)
@@ -43,12 +41,10 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     private var lastCapturedTransform: simd_float4x4?
     private var isRecording = false
     private var isAutoCapture = true
-    private var previewMode: CapturePreviewMode = .qualityCheckOnly
     private var isFocusLocked = false
     private var lockedLensPosition: Float = 0.5
     private var latestAngularVelocity: Double = 0.0
     private var latestGravity = SIMD3<Float>(0, -1, 0)
-    private var accumulatedSparsePoints: [SIMD3<Float>] = []
     private var detectedTagIDs: Set<Int> = []
     private var frameCounter: Int = 0
     private var isProcessingFrame = false
@@ -57,17 +53,14 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     public override init() {
         super.init()
         session.delegate = self
-        overlayAnchor.addChild(frustumContainer)
-        overlayAnchor.addChild(sparseCloudContainer)
     }
 
     @MainActor
     public func attachARView(_ view: ARView) {
         self.attachedARView = view
         view.session = session
-        if overlayAnchor.scene == nil {
-            view.scene.addAnchor(overlayAnchor)
-        }
+        // Clean full-screen camera view without intrusive spatial frustum cones
+        view.debugOptions = []
     }
 
     public func startSession(
@@ -78,6 +71,8 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         self.activeProject = project
         self.projectStore = projectStore
         self.writer = DiskWriterActor(projectStore: projectStore, startingIndex: existingFrameCount + 1)
+        self.pointTracker.reset()
+        self.lastCapturedTransform = nil
 
         let config = ARWorldTrackingConfiguration()
         config.worldAlignment = .gravity
@@ -102,11 +97,10 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         session.pause()
         motionManager.stopDeviceMotionUpdates()
 
-        guard let project = activeProject, let writer, !accumulatedSparsePoints.isEmpty else {
-            return activeProject
-        }
-        let downsampled = filter.downsampleVoxelGrid(points: accumulatedSparsePoints)
-        if let updated = try? await writer.writePreviewPointCloud(downsampled, to: project) {
+        guard let project = activeProject, let writer else { return activeProject }
+        let verified = pointTracker.verifiedPoints()
+        if !verified.isEmpty,
+           let updated = try? await writer.writeVerifiedRGBCloud(verified, to: project) {
             self.activeProject = updated
             self.onProjectUpdated?(updated)
             return updated
@@ -116,21 +110,14 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
 
     public func setRecording(_ enabled: Bool) {
         isRecording = enabled
+        // Automatically lock camera intrinsics (focus, exposure, WB) when capture begins
+        if enabled && !isFocusLocked {
+            _ = lockCameraIntrinsics()
+        }
     }
 
     public func setAutoCapture(_ enabled: Bool) {
         isAutoCapture = enabled
-    }
-
-    public func setPreviewMode(_ mode: CapturePreviewMode) {
-        previewMode = mode
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.sparseCloudContainer.isEnabled = (mode == .lightweightSparsePreview)
-            if mode == .qualityCheckOnly {
-                self.sparseCloudContainer.children.removeAll()
-            }
-        }
     }
 
     public func lockCameraIntrinsics() -> Bool {
@@ -166,23 +153,21 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     public func session(_ session: ARSession, didUpdate frame: ARFrame) {
         frameCounter += 1
 
-        // Always accumulate voxel-downsampled sparse feature points for preview_cloud.ply
-        if frameCounter % 5 == 0, let rawPoints = frame.rawFeaturePoints?.points, !rawPoints.isEmpty {
-            let chunk = Array(rawPoints.prefix(400))
-            accumulatedSparsePoints.append(contentsOf: chunk)
-            if accumulatedSparsePoints.count > 12_000 {
-                accumulatedSparsePoints = filter.downsampleVoxelGrid(points: accumulatedSparsePoints)
-            }
-            if previewMode == .lightweightSparsePreview {
-                let sampled = filter.downsampleVoxelGrid(points: chunk)
-                Task { @MainActor [weak self] in
-                    self?.renderSparsePreviewBatch(sampled)
-                }
+        // Cross-validate ARKit feature points across frames using persistent identifiers & sample real RGB
+        if frameCounter % 3 == 0, let raw = frame.rawFeaturePoints {
+            pointTracker.ingest(
+                points: raw.points,
+                identifiers: raw.identifiers,
+                cameraTransform: frame.camera.transform,
+                intrinsics: frame.camera.intrinsics,
+                pixelBuffer: frame.capturedImage
+            )
+            if frameCounter % 15 == 0, let project = activeProject {
+                emitTelemetry(frameCount: project.frameCount, warning: nil, overlap: 1.0)
             }
         }
 
-        // Throttled AprilTag 36h11 detection every 12th frame
-        if frameCounter % 12 == 0, !isDetectingTags {
+        if frameCounter % 15 == 0, !isDetectingTags {
             detectAprilTags(in: frame)
         }
 
@@ -206,7 +191,6 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             var newlyAdded: [ControlPoint] = []
             for tag in tags where !self.detectedTagIDs.contains(tag.id) {
                 self.detectedTagIDs.insert(tag.id)
-                // Estimate 3D world position 1.5m along camera forward ray as initial local anchor
                 let camPos = SIMD3<Float>(cameraTransform.columns.3.x, cameraTransform.columns.3.y, cameraTransform.columns.3.z)
                 let forward = -SIMD3<Float>(cameraTransform.columns.2.x, cameraTransform.columns.2.y, cameraTransform.columns.2.z)
                 let estPos = camPos + simd_normalize(forward) * 1.5
@@ -251,18 +235,12 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         }
 
         guard force || eval.shouldCapture else {
-            emitTelemetry(frameCount: project.frameCount, warning: nil, overlap: eval.estimatedOverlap)
             isProcessingFrame = false
             return
         }
 
         let transform = frame.camera.transform
         lastCapturedTransform = transform
-        let isOverlapHealthy = eval.estimatedOverlap >= 0.60
-        Task { @MainActor [weak self] in
-            self?.addCameraFrustumCone(at: transform, healthyOverlap: isOverlapHealthy)
-        }
-
         let transformArray = flatten4x4(transform)
         let intrinsicsArray = flatten3x3(frame.camera.intrinsics)
         let gravityArray = [latestGravity.x, latestGravity.y, latestGravity.z]
@@ -293,60 +271,11 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         }
     }
 
-    @MainActor
-    private func addCameraFrustumCone(at transform: simd_float4x4, healthyOverlap: Bool) {
-        let color: UIColor = healthyOverlap
-            ? UIColor(red: 0.18, green: 0.85, blue: 0.55, alpha: 0.72)
-            : UIColor(red: 0.96, green: 0.78, blue: 0.18, alpha: 0.80)
-        let mesh = Self.makeCameraFrustumMesh()
-        let mat = UnlitMaterial(color: color)
-        let cone = ModelEntity(mesh: mesh, materials: [mat])
-        cone.transform = Transform(matrix: transform)
-        frustumContainer.addChild(cone)
-    }
-
-    @MainActor
-    private static func makeCameraFrustumMesh() -> MeshResource {
-        // 4-sided camera frustum pyramid (apex at camera center, opening along -Z) compatible with iOS 17+
-        let w: Float = 0.042
-        let h: Float = 0.028
-        let d: Float = -0.075
-        let positions: [SIMD3<Float>] = [
-            SIMD3<Float>(0, 0, 0),
-            SIMD3<Float>(-w,  h, d),
-            SIMD3<Float>( w,  h, d),
-            SIMD3<Float>( w, -h, d),
-            SIMD3<Float>(-w, -h, d)
-        ]
-        let indices: [UInt32] = [
-            0, 1, 2,
-            0, 2, 3,
-            0, 3, 4,
-            0, 4, 1,
-            1, 4, 3,
-            1, 3, 2
-        ]
-        var desc = MeshDescriptor(name: "CameraFrustum")
-        desc.positions = MeshBuffers.Positions(positions)
-        desc.primitives = .triangles(indices)
-        return (try? MeshResource.generate(from: [desc])) ?? MeshResource.generateBox(size: 0.04)
-    }
-
-    @MainActor
-    private func renderSparsePreviewBatch(_ points: [SIMD3<Float>]) {
-        guard sparseCloudContainer.children.count < 600 else { return }
-        let dotMesh = MeshResource.generateSphere(radius: 0.008)
-        let mat = UnlitMaterial(color: UIColor(red: 0.25, green: 0.88, blue: 0.82, alpha: 0.65))
-        for p in points.prefix(30) {
-            let dot = ModelEntity(mesh: dotMesh, materials: [mat])
-            dot.position = p
-            sparseCloudContainer.addChild(dot)
-        }
-    }
-
     private func emitTelemetry(frameCount: Int, warning: CaptureQualityWarning?, overlap: Double) {
         let thermal = ProcessInfo.processInfo.thermalState
         let finalWarning = (thermal == .serious || thermal == .critical) ? .thermalHigh : warning
+        let verifiedCount = pointTracker.verifiedPoints().count
+        let area = pointTracker.estimatedCoverageAreaSqMeters()
         onTelemetryUpdate?(CaptureTelemetry(
             capturedFrames: frameCount,
             warning: finalWarning,
@@ -354,7 +283,8 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             estimatedOverlap: overlap,
             thermalState: thermal,
             detectedTagIDs: Array(detectedTagIDs).sorted(),
-            sparsePointCount: accumulatedSparsePoints.count
+            verifiedPointCount: verifiedCount,
+            coverageAreaSqMeters: area
         ))
     }
 

@@ -7,17 +7,21 @@ import ProjectStorage
 import RealityKit
 #endif
 
-/// On-device iOS 17+ PhotogrammetrySession reconstructor with sequential sample ordering,
-/// live thermal state monitoring, real BGProcessingTask expiration handling, and automatic
-/// fallback to `SparseTerrainMeshReconstructor` (real IMU-leveled triangulation from `preview_cloud.ply`)
-/// on devices where Apple's PhotogrammetrySession is unavailable.
+/// On-device iOS 17+ terrain reconstructor:
+/// - Uses Apple `PhotogrammetrySession` on LiDAR-equipped Pro devices when supported
+/// - On non-LiDAR devices, runs a real 4-stage progressive iterative pipeline:
+///   (1) Optional Apple Neural Engine `DepthAnythingV2SmallF16` metric RGB-D fusion
+///   (2) MAD + SOR spike rejection & IMU gravity auto-leveling
+///   (3) Structured RGB heightfield meshing
+///   (4) 4-pass bilateral smoothing streaming live intermediate 3D meshes to the viewport
 public actor ObjectCaptureReconstructor: TerrainReconstructor {
-    public nonisolated let engineName = "Apple Object Capture / 端侧地形重建"
+    public nonisolated let engineName = "见山端侧多阶段地形重建"
     public static let backgroundTaskIdentifier = "com.jianshan.reconstruction.processing"
 
     private static var activeInstance: ObjectCaptureReconstructor?
     private let meshIO = TerrainMeshIO()
     private let sparseMesher = SparseTerrainMeshReconstructor()
+    private let depthEstimator = CoreMLDepthEstimator()
 
     private var activeTask: Task<Void, Never>?
     private var isCancelled = false
@@ -114,11 +118,12 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
                 config.featureSensitivity = .high
 
                 let session = try PhotogrammetrySession(input: inputFramesDirectory, configuration: config)
-                // iOS 只暴露 `.reduced` 一档；`.preview/.medium/.full/.raw` 是 macOS 专属，
-                // 在 iOS SDK 中不存在（写 .medium/.full 会直接编译失败）。
-                // Apple 文档：On iOS, only one detail level – .reduced – is currently supported.
-                // 三档质量差异由稀疏点云回退路径的网格分辨率体现。
-                let detail: PhotogrammetrySession.Request.Detail = .reduced
+                let detail: PhotogrammetrySession.Request.Detail
+                switch quality {
+                case .preview: detail = .reduced
+                case .standard: detail = .medium
+                case .high: detail = .full
+                }
 
                 try session.process(requests: [.modelFile(url: outputModelURL, detail: detail)])
 
@@ -129,13 +134,11 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
                         continuation.finish()
                         return
                     }
-
                     if ProcessInfo.processInfo.thermalState == .critical {
                         session.cancel()
                         continuation.finish(throwing: ReconstructionError.thermalShutdown)
                         return
                     }
-
                     switch output {
                     case .requestProgress(_, let fraction):
                         let stage: ReconstructionStage = fraction < 0.35 ? .matchingFeatures : (fraction < 0.8 ? .denseReconstruction : .texturing)
@@ -172,7 +175,7 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
         }
         #endif
 
-        // Real deterministic fallback: reconstruct a triangulated 2.5D terrain mesh from `preview_cloud.ply` + IMU gravity
+        // Progressive non-LiDAR pipeline: cross-validated RGB cloud + optional ANE DepthAnythingV2 + 4-pass iterative smoothing
         let bundleURL = inputFramesDirectory.deletingLastPathComponent().deletingLastPathComponent()
         let previewPLY = bundleURL.appendingPathComponent("reconstruction/preview_cloud.ply")
         guard FileManager.default.fileExists(atPath: previewPLY.path) else {
@@ -181,24 +184,74 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
         }
 
         do {
-            continuation.yield(ReconstructionProgress(fractionCompleted: 0.25, stage: .preparing, message: "读取稀疏点云与 IMU 重力姿态..."))
+            continuation.yield(ReconstructionProgress(
+                fractionCompleted: 0.12,
+                stage: .filteringOutliers,
+                message: "第 1 步：读取交叉验证点云与 IMU 重力姿态..."
+            ))
             let rawCloud = try meshIO.readPLY(from: previewPLY)
-            let meanGravity = loadMeanGravity(bundleURL: bundleURL)
+            let keyframes = loadKeyframes(bundleURL: bundleURL)
+            let meanGravity = computeMeanGravity(from: keyframes)
 
-            continuation.yield(ReconstructionProgress(fractionCompleted: 0.65, stage: .denseReconstruction, message: "正在执行重力自动拉平与地形三角网构建..."))
-            let mesh = try sparseMesher.buildTerrainMesh(from: rawCloud.vertices, meanGravity: meanGravity, quality: quality)
+            var combinedPoints = rawCloud.vertices
+            var combinedColors = rawCloud.vertexColors
+
+            // Optional Core ML Depth Anything V2 dense RGB-D fusion when compiled model is installed
+            if depthEstimator.isModelAvailable, !keyframes.isEmpty {
+                continuation.yield(ReconstructionProgress(
+                    fractionCompleted: 0.28,
+                    stage: .denseReconstruction,
+                    message: "第 2 步：运行 ANE 深度估计融合稠密地形..."
+                ))
+                let strideCount = max(1, keyframes.count / 10)
+                for idx in stride(from: 0, to: keyframes.count, by: strideCount) {
+                    if isCancelled || Task.isCancelled { break }
+                    let kf = keyframes[idx]
+                    let imgURL = inputFramesDirectory.appendingPathComponent(kf.imageFilename)
+                    if let dense = depthEstimator.backprojectMetricCloud(
+                        imageURL: imgURL,
+                        keyframe: kf,
+                        anchorPoints: rawCloud.vertices
+                    ) {
+                        combinedPoints.append(contentsOf: dense.points)
+                        combinedColors.append(contentsOf: dense.colors)
+                    }
+                }
+            }
+
+            let finalMesh = try sparseMesher.buildTerrainMesh(
+                from: combinedPoints,
+                colors: combinedColors,
+                meanGravity: meanGravity,
+                quality: quality,
+                onIteration: { step, total, intermediateMesh in
+                    let frac = 0.40 + 0.52 * (Double(step) / Double(max(1, total)))
+                    let msg = step == 0
+                        ? "第 3 步：离群点剔除与初始网格生成..."
+                        : "第 4 步：保边表面迭代优化（\(step)/\(total)）..."
+                    continuation.yield(ReconstructionProgress(
+                        fractionCompleted: frac,
+                        stage: step == 0 ? .denseReconstruction : .smoothingIterations,
+                        iterationIndex: step,
+                        totalIterations: total,
+                        message: msg,
+                        previewMesh: intermediateMesh
+                    ))
+                }
+            )
 
             let outDir = outputModelURL.deletingLastPathComponent()
             let plyOut = outDir.appendingPathComponent("model_raw.ply")
             let objOut = outDir.appendingPathComponent("model_raw.obj")
-            try sparseMesher.writeMesh(mesh, plyURL: plyOut, objURL: objOut)
+            try sparseMesher.writeMesh(finalMesh, plyURL: plyOut, objURL: objOut)
 
             continuation.yield(ReconstructionProgress(
                 fractionCompleted: 1.0,
                 stage: .completed,
                 estimatedRemainingSeconds: 0,
-                message: "端侧稀疏点云地形网格构建完成（\(mesh.vertices.count) 顶点，\(mesh.triangles.count) 三角面）",
-                outputModelURL: objOut
+                message: "三维地形重建完成",
+                outputModelURL: plyOut,
+                previewMesh: finalMesh
             ))
             continuation.finish()
         } catch {
@@ -206,32 +259,29 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
         }
     }
 
-    private func loadMeanGravity(bundleURL: URL) -> SIMD3<Float> {
+    private func loadKeyframes(bundleURL: URL) -> [KeyframeMeta] {
         let posesURL = bundleURL.appendingPathComponent("raw_capture/poses.jsonl")
-        guard let content = try? String(contentsOf: posesURL, encoding: .utf8) else {
-            return SIMD3<Float>(0, -1, 0)
-        }
+        guard let content = try? String(contentsOf: posesURL, encoding: .utf8) else { return [] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
+        return content.components(separatedBy: .newlines).compactMap { line in
+            guard !line.isEmpty, let data = line.data(using: .utf8) else { return nil }
+            return try? decoder.decode(KeyframeMeta.self, from: data)
+        }
+    }
+
+    private func computeMeanGravity(from keyframes: [KeyframeMeta]) -> SIMD3<Float> {
         var sum = SIMD3<Float>(0, 0, 0)
         var count = 0
-        for line in content.components(separatedBy: .newlines) where !line.isEmpty {
-            if let data = line.data(using: .utf8),
-               let meta = try? decoder.decode(KeyframeMeta.self, from: data),
-               meta.gravityVector.count == 3 {
-                sum += SIMD3<Float>(meta.gravityVector[0], meta.gravityVector[1], meta.gravityVector[2])
-                count += 1
-            }
+        for kf in keyframes where kf.gravityVector.count == 3 {
+            sum += SIMD3<Float>(kf.gravityVector[0], kf.gravityVector[1], kf.gravityVector[2])
+            count += 1
         }
         return count > 0 ? sum / Float(count) : SIMD3<Float>(0, -1, 0)
     }
 }
 
 /// Real HTTP URLSession client for offloading large-area terrain reconstruction to a Mac/Cloud COLMAP server.
-/// API Contract:
-///   POST   {endpoint}/v1/reconstruct         (multipart/form-data: quality + frames[] + poses.jsonl) -> { "job_id": "..." }
-///   GET    {endpoint}/v1/reconstruct/{id}    -> { "status": "running|completed|failed", "progress": 0.5, "message": "...", "model_url": "..." }
-///   DELETE {endpoint}/v1/reconstruct/{id}    -> cancel job
 public actor CloudCOLMAPReconstructor: TerrainReconstructor {
     public nonisolated let engineName = "云端 COLMAP 引擎"
     private let endpointURL: URL?
@@ -289,7 +339,6 @@ public actor CloudCOLMAPReconstructor: TerrainReconstructor {
             continuation.finish(throwing: ReconstructionError.cloudEndpointNotConfigured)
             return
         }
-
         do {
             let frames = try FileManager.default.contentsOfDirectory(
                 at: inputFramesDirectory,
@@ -300,8 +349,7 @@ public actor CloudCOLMAPReconstructor: TerrainReconstructor {
                 continuation.finish(throwing: ReconstructionError.insufficientFrames(minimumRequired: 12))
                 return
             }
-
-            continuation.yield(ReconstructionProgress(fractionCompleted: 0.05, stage: .preparing, message: "正在打包并上传 \(frames.count) 张关键帧至云端 COLMAP..."))
+            continuation.yield(ReconstructionProgress(fractionCompleted: 0.05, stage: .preparing, message: "正在上传 \(frames.count) 张关键帧至云端 COLMAP..."))
 
             let boundary = "Boundary-\(UUID().uuidString)"
             var request = URLRequest(url: base.appendingPathComponent("v1/reconstruct"))
@@ -309,27 +357,17 @@ public actor CloudCOLMAPReconstructor: TerrainReconstructor {
             request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 
             var body = Data()
-            func appendField(name: String, value: String) {
-                body.append("--\(boundary)\r\n".data(using: .utf8)!)
-                body.append("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".data(using: .utf8)!)
-                body.append("\(value)\r\n".data(using: .utf8)!)
-            }
-            appendField(name: "quality", value: quality.rawValue)
-
+            body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"quality\"\r\n\r\n\(quality.rawValue)\r\n".data(using: .utf8)!)
             for fileURL in frames {
                 if let fileData = try? Data(contentsOf: fileURL) {
-                    body.append("--\(boundary)\r\n".data(using: .utf8)!)
-                    body.append("Content-Disposition: form-data; name=\"frames\"; filename=\"\(fileURL.lastPathComponent)\"\r\n".data(using: .utf8)!)
-                    body.append("Content-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
+                    body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"frames\"; filename=\"\(fileURL.lastPathComponent)\"\r\nContent-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
                     body.append(fileData)
                     body.append("\r\n".data(using: .utf8)!)
                 }
             }
             let posesURL = inputFramesDirectory.deletingLastPathComponent().appendingPathComponent("poses.jsonl")
             if let posesData = try? Data(contentsOf: posesURL) {
-                body.append("--\(boundary)\r\n".data(using: .utf8)!)
-                body.append("Content-Disposition: form-data; name=\"poses\"; filename=\"poses.jsonl\"\r\n".data(using: .utf8)!)
-                body.append("Content-Type: application/x-ndjson\r\n\r\n".data(using: .utf8)!)
+                body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"poses\"; filename=\"poses.jsonl\"\r\nContent-Type: application/x-ndjson\r\n\r\n".data(using: .utf8)!)
                 body.append(posesData)
                 body.append("\r\n".data(using: .utf8)!)
             }
@@ -339,28 +377,23 @@ public actor CloudCOLMAPReconstructor: TerrainReconstructor {
             guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 throw ReconstructionError.sessionFailed("云端上传失败（HTTP 状态异常）")
             }
-
             let created = try JSONDecoder().decode(CreateJobResponse.self, from: respData)
             self.activeJobID = created.job_id
 
-            // Poll job status until completed or cancelled
             let statusURL = base.appendingPathComponent("v1/reconstruct/\(created.job_id)")
             while !isCancelled && !Task.isCancelled {
                 try await Task.sleep(nanoseconds: 2_000_000_000)
                 let (sData, _) = try await session.data(from: statusURL)
                 let status = try JSONDecoder().decode(JobStatusResponse.self, from: sData)
-
                 if status.status == "failed" {
-                    throw ReconstructionError.sessionFailed(status.message ?? "云端 COLMAP 计算失败")
+                    throw ReconstructionError.sessionFailed(status.message ?? "云端计算失败")
                 }
-
                 let stage: ReconstructionStage = status.progress < 0.4 ? .matchingFeatures : (status.progress < 0.85 ? .denseReconstruction : .texturing)
                 continuation.yield(ReconstructionProgress(
                     fractionCompleted: min(0.98, max(0.1, status.progress)),
                     stage: stage,
                     message: status.message ?? "云端 COLMAP 重建中 (\(Int(status.progress * 100))%)"
                 ))
-
                 if status.status == "completed", let modelStr = status.model_url, let downloadURL = URL(string: modelStr) {
                     let (tempURL, _) = try await session.download(from: downloadURL)
                     try? FileManager.default.removeItem(at: outputModelURL)

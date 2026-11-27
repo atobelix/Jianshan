@@ -4,8 +4,8 @@ import CoreImage
 import simd
 import JianshanDomain
 
-/// Actor-isolated incremental disk writer keeping peak capture memory under ~150MB,
-/// saving real keyframe images, thumbnail JPEG, and sparse preview PLY cloud.
+/// Actor-isolated incremental disk writer saving keyframes, thumbnail JPEG,
+/// and cross-validated RGB sparse point cloud (`preview_cloud.ply`).
 public actor DiskWriterActor {
     private let projectStore: any ProjectStore
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
@@ -48,7 +48,6 @@ public actor DiskWriterActor {
 
         var updatedProject = try await projectStore.appendKeyframe(meta, imageData: imageData, to: project)
 
-        // Generate a real project thumbnail on the first captured keyframe if absent
         if updatedProject.thumbnailRelativePath == nil,
            let thumbData = encodeThumbnailJPEG(pixelBuffer: pixelBuffer) {
             let bundleURL = await projectStore.projectBundleURL(for: updatedProject)
@@ -62,9 +61,9 @@ public actor DiskWriterActor {
         return (updatedProject, meta)
     }
 
-    /// Persists the voxel-downsampled ARKit sparse feature cloud to `reconstruction/preview_cloud.ply`.
-    public func writePreviewPointCloud(
-        _ points: [SIMD3<Float>],
+    /// Persists the multi-view cross-validated RGB point cloud to `reconstruction/preview_cloud.ply`.
+    public func writeVerifiedRGBCloud(
+        _ points: [VerifiedColoredPoint],
         to project: TerrainProject
     ) async throws -> TerrainProject {
         guard !points.isEmpty else { return project }
@@ -82,11 +81,18 @@ public actor DiskWriterActor {
             "property float x",
             "property float y",
             "property float z",
+            "property uchar red",
+            "property uchar green",
+            "property uchar blue",
             "end_header"
         ]
-        lines.reserveCapacity(points.count + 7)
-        for p in points {
-            lines.append(String(format: "%.5f %.5f %.5f", p.x, p.y, p.z))
+        lines.reserveCapacity(points.count + 10)
+        for pt in points {
+            lines.append(String(
+                format: "%.5f %.5f %.5f %u %u %u",
+                pt.position.x, pt.position.y, pt.position.z,
+                pt.color.x, pt.color.y, pt.color.z
+            ))
         }
         try (lines.joined(separator: "\n") + "\n").write(to: plyURL, atomically: true, encoding: .utf8)
 
@@ -109,7 +115,6 @@ public actor DiskWriterActor {
         ) {
             return heicData
         }
-
         if let jpegData = ciContext.jpegRepresentation(
             of: ciImage,
             colorSpace: colorSpace,
@@ -117,7 +122,6 @@ public actor DiskWriterActor {
         ) {
             return jpegData
         }
-
         throw NSError(domain: "Jianshan.Capture", code: 500, userInfo: [NSLocalizedDescriptionKey: "图像帧编码失败"])
     }
 

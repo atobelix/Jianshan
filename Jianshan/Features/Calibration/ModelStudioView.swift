@@ -1,11 +1,17 @@
 import SwiftUI
 import JianshanDomain
+import RenderingEngine
 
+/// Clean, unified Apple-HIG 3D Model Studio:
+/// - Already-reconstructed projects open directly into full-screen 3D view (no intrusive rebuild drawer)
+/// - Defaults to Real Photographic RGB surface with 1-tap toggle to Hypsometric Elevation + Contours
+/// - Live 3D iterative convergence visualization during reconstruction
+/// - Advanced workflows (Re-reconstruct, Scale Bar, GCP Calibration, Export) neatly housed in the `···` menu
 public struct ModelStudioView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var viewModel: ModelStudioViewModel
-    @State private var sheetDetent: PresentationDetent = .height(140)
-    @State private var showingInspectorSheet = true
+    @State private var showingCalibrationSheet = false
+    @State private var showingRebuildSheet = false
     @State private var showingExportSheet = false
     @State private var editingGCP: ControlPoint?
     @State private var scaleBarLengthText = "1.00"
@@ -21,56 +27,64 @@ public struct ModelStudioView: View {
             }
             .ignoresSafeArea()
 
-            if !viewModel.sceneController.hasLoadedModel {
-                VStack(spacing: 10) {
-                    Image(systemName: "cube.transparent")
-                        .font(.system(size: 42))
-                        .foregroundStyle(.teal.opacity(0.8))
-                    Text("尚未生成三维地形模型")
-                        .font(.headline)
-                    Text("请在下方抽屉点击「手动触发重建」，将采集的关键帧与点云转为三维网格。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 40)
+            VStack(spacing: 12) {
+                topBar
+                if viewModel.interactionMode != .probe {
+                    activeModeBanner
                 }
-                .padding(.bottom, 120)
-            }
-
-            VStack {
-                topStudioHeader
-                modeSelectorBar
                 Spacer()
+
+                if let error = viewModel.errorMessage {
+                    toastPill(error, isError: true)
+                } else if let status = viewModel.statusMessage {
+                    toastPill(status, isError: false)
+                }
+
                 if let probe = viewModel.latestProbe {
                     ElevationProbeBubble(reading: probe) {
                         viewModel.latestProbe = nil
                     }
-                    .padding(.bottom, 150)
                 }
+
+                bottomDock
             }
             .padding(.horizontal, 16)
-            .padding(.top, 10)
+            .padding(.top, 8)
+            .padding(.bottom, 18)
 
-            HStack {
-                Spacer()
-                ElevationLegendView(
-                    minElevation: viewModel.sceneController.minElevation,
-                    maxElevation: viewModel.sceneController.maxElevation,
-                    contourInterval: $viewModel.contourInterval,
-                    showContours: $viewModel.showContours,
-                    onChange: { viewModel.updateContourSettings() }
-                )
-                .padding(.trailing, 14)
+            // Show elevation legend ONLY in hypsometric mode and when a mesh exists
+            if viewModel.hasReconstructedMesh && viewModel.renderMode == .hypsometric && !viewModel.isReconstructing {
+                HStack {
+                    Spacer()
+                    ElevationLegendView(
+                        minElevation: viewModel.sceneController.minElevation,
+                        maxElevation: viewModel.sceneController.maxElevation,
+                        contourInterval: $viewModel.contourInterval,
+                        showContours: $viewModel.showContours,
+                        onChange: { viewModel.updateContourSettings() }
+                    )
+                    .padding(.trailing, 14)
+                }
             }
         }
         .task { await viewModel.loadInitialState() }
         .onDisappear { viewModel.stopListeners() }
-        .sheet(isPresented: $showingInspectorSheet) {
-            studioDrawerContent
-                .presentationDetents([.height(140), .medium, .large], selection: $sheetDetent)
-                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        .sheet(isPresented: $showingCalibrationSheet) {
+            CalibrationSheetView(
+                viewModel: viewModel,
+                onEditGCP: { editingGCP = $0 },
+                onPickOnSurface: {
+                    showingCalibrationSheet = false
+                    viewModel.interactionMode = .pickGCP
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationCornerRadius(24)
+        }
+        .sheet(isPresented: $showingRebuildSheet) {
+            RebuildOptionsSheet(viewModel: viewModel)
+                .presentationDetents([.height(290)])
                 .presentationCornerRadius(24)
-                .interactiveDismissDisabled()
         }
         .sheet(isPresented: $showingExportSheet) {
             ExportSheetView(viewModel: viewModel)
@@ -91,7 +105,10 @@ public struct ModelStudioView: View {
         .alert("输入已知标尺长度（米）", isPresented: $viewModel.showingScaleBarPrompt) {
             TextField("例如 1.00", text: $scaleBarLengthText)
                 .keyboardType(.decimalPad)
-            Button("取消", role: .cancel) { viewModel.scaleBarPoints.removeAll() }
+            Button("取消", role: .cancel) {
+                viewModel.scaleBarPoints.removeAll()
+                viewModel.interactionMode = .probe
+            }
             Button("应用比例尺") {
                 if let meters = Double(scaleBarLengthText) {
                     Task { await viewModel.applyKnownScaleBar(distanceMeters: meters) }
@@ -100,255 +117,141 @@ public struct ModelStudioView: View {
         }
     }
 
-    private var topStudioHeader: some View {
-        HStack {
-            Button {
-                showingInspectorSheet = false
-                dismiss()
-            } label: {
+    private var topBar: some View {
+        HStack(spacing: 10) {
+            Button { dismiss() } label: {
                 Image(systemName: "chevron.left")
-                    .font(.headline)
-                    .padding(11)
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 40, height: 40)
                     .background(.ultraThinMaterial, in: Circle())
             }
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(viewModel.project.name)
                     .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
                 Text(viewModel.project.accuracyStatus.badgeText)
                     .font(.caption2)
                     .monospacedDigit()
                     .foregroundStyle(.teal)
             }
+            .frame(height: 40)
             .padding(.horizontal, 14)
-            .padding(.vertical, 8)
             .background(.ultraThinMaterial, in: Capsule())
 
             Spacer()
 
-            Button {
-                Task { await viewModel.autoLevelWithIMUGravity() }
+            Menu {
+                Button("控制点配准 (GCP)", systemImage: "mappin.and.ellipse") {
+                    showingCalibrationSheet = true
+                }
+                Button("已知标尺定标", systemImage: "ruler") {
+                    viewModel.scaleBarPoints.removeAll()
+                    viewModel.interactionMode = .scaleBar
+                }
+                Divider()
+                Button("导出成果 (.las / .dxf / .obj / PDF)", systemImage: "square.and.arrow.up") {
+                    showingExportSheet = true
+                }
+                Button("重新重建模型", systemImage: "arrow.triangle.2.circlepath") {
+                    showingRebuildSheet = true
+                }
             } label: {
-                Image(systemName: "level")
-                    .font(.subheadline)
-                    .padding(10)
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 40, height: 40)
                     .background(.ultraThinMaterial, in: Circle())
-            }
-
-            Button {
-                showingExportSheet = true
-            } label: {
-                Label("导出", systemImage: "square.and.arrow.up")
-                    .font(.subheadline.weight(.semibold))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                    .background(.ultraThinMaterial, in: Capsule())
             }
         }
         .foregroundStyle(.white)
     }
 
-    private var modeSelectorBar: some View {
-        HStack(spacing: 6) {
-            ForEach(StudioInteractionMode.allCases) { mode in
-                Button {
-                    viewModel.interactionMode = mode
-                } label: {
-                    Text(mode.rawValue)
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(
-                            Capsule().fill(viewModel.interactionMode == mode ? Color.teal : Color.clear)
-                        )
-                        .foregroundStyle(viewModel.interactionMode == mode ? .black : .white)
-                }
-            }
-        }
-        .padding(4)
-        .background(.ultraThinMaterial, in: Capsule())
-    }
-
-    private var studioDrawerContent: some View {
-        VStack(spacing: 14) {
-            Picker("工作台模式", selection: $viewModel.selectedTab) {
-                ForEach(ModelStudioViewModel.SheetTab.allCases) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 16)
-            .padding(.top, 18)
-
-            if let error = viewModel.errorMessage {
-                Text(error).font(.caption).foregroundStyle(.red).padding(.horizontal, 16)
-            } else if let status = viewModel.statusMessage {
-                Text(status).font(.caption).foregroundStyle(.teal).padding(.horizontal, 16)
-            }
-
-            ScrollView {
-                switch viewModel.selectedTab {
-                case .reconstruction:
-                    reconstructionTab
-                case .calibration:
-                    calibrationTab
-                }
-            }
-        }
-    }
-
-    private var reconstructionTab: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("建模精度档位")
+    private var activeModeBanner: some View {
+        HStack(spacing: 10) {
+            Text(viewModel.interactionMode == .pickGCP ? "点击地形表面放置控制点" : "依次点击标尺两端点")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-
-            HStack(spacing: 10) {
-                ForEach(ReconstructionQuality.allCases) { quality in
-                    Button {
-                        viewModel.selectedQuality = quality
-                    } label: {
-                        VStack(spacing: 4) {
-                            Text(quality.displayName).font(.subheadline.weight(.semibold))
-                            Text(quality.subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .background(
-                            RoundedRectangle(cornerRadius: 12)
-                                .fill(viewModel.selectedQuality == quality ? Color.teal.opacity(0.24) : Color.white.opacity(0.06))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12)
-                                .strokeBorder(viewModel.selectedQuality == quality ? Color.teal : .clear, lineWidth: 1.2)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                }
+            Button("取消") {
+                viewModel.interactionMode = .probe
+                viewModel.scaleBarPoints.removeAll()
             }
-
-            if viewModel.isReconstructing, let progress = viewModel.reconstructionProgress {
-                HStack(spacing: 14) {
-                    ProgressView(value: progress.fractionCompleted)
-                        .progressViewStyle(.circular)
-                        .tint(.teal)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(progress.message).font(.subheadline)
-                        if let rem = progress.estimatedRemainingSeconds {
-                            Text("预计剩余 \(Int(rem)) 秒").font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer()
-                    Button("取消", role: .destructive) { viewModel.cancelReconstruction() }
-                        .font(.caption.weight(.semibold))
-                }
-                .padding(12)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-            } else {
-                Button {
-                    viewModel.startReconstruction()
-                } label: {
-                    Label("手动触发重建 (\(viewModel.project.frameCount) 帧)", systemImage: "cube.fill")
-                        .font(.headline)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 13)
-                        .background(Color.teal, in: RoundedRectangle(cornerRadius: 14))
-                        .foregroundStyle(.black)
-                }
-            }
+            .font(.caption.weight(.bold))
+            .foregroundStyle(.teal)
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 24)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.ultraThinMaterial, in: Capsule())
+        .foregroundStyle(.white)
     }
 
-    private var calibrationTab: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
+    @ViewBuilder
+    private var bottomDock: some View {
+        if viewModel.isReconstructing {
+            // Live iterative 3D reconstruction progress pill
+            HStack(spacing: 12) {
+                ProgressView(value: viewModel.reconstructionProgress?.fractionCompleted ?? 0.1)
+                    .progressViewStyle(.circular)
+                    .tint(.teal)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("七参数配准均方根误差 (RMSE)")
-                        .font(.caption).foregroundStyle(.secondary)
-                    if let rmse = viewModel.calibration.transform?.rmseMeters {
-                        Text(String(format: "± %.2f cm (%.4f m)", rmse * 100.0, rmse))
-                            .font(.title3.weight(.bold)).monospacedDigit()
-                            .foregroundStyle(rmse < 0.05 ? .green : .yellow)
-                    } else {
-                        Text("待解算（请切换到「表面打点」选取 ≥3 个控制点）")
-                            .font(.caption).foregroundStyle(.secondary)
+                    Text(viewModel.reconstructionProgress?.message ?? "正在迭代求解三维地形...")
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    if let frac = viewModel.reconstructionProgress?.fractionCompleted {
+                        Text("进度 \(Int(frac * 100))%")
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
                     }
                 }
-                Spacer()
-                Button("解算高程") {
-                    Task { await viewModel.solveGeoreferencing() }
-                }
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .background(Color.teal, in: Capsule())
-                .foregroundStyle(.black)
-                .disabled(viewModel.calibration.controlPoints.count < 3)
+                Spacer(minLength: 8)
+                Button("取消") { viewModel.cancelReconstruction() }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.red)
             }
-            .padding(12)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
-
-            HStack {
-                Text("控制点列表 (\(viewModel.calibration.controlPoints.count))")
-                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Spacer()
-                Button {
-                    viewModel.interactionMode = .pickGCP
-                    sheetDetent = .height(140)
-                    viewModel.statusMessage = "请直接点击 3D 地形模型表面放置控制点。"
-                } label: {
-                    Label("在 3D 表面打点", systemImage: "mappin.and.ellipse")
-                        .font(.caption.weight(.semibold)).foregroundStyle(.teal)
-                }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(.ultraThinMaterial, in: Capsule())
+            .foregroundStyle(.white)
+        } else if !viewModel.hasReconstructedMesh {
+            // Clean single action prompt when model has not been built yet
+            Button {
+                viewModel.startReconstruction()
+            } label: {
+                Label("开始三维重建（\(viewModel.project.frameCount) 帧）", systemImage: "cube.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(height: 48)
+                    .padding(.horizontal, 24)
+                    .background(Color.teal, in: Capsule())
+                    .foregroundStyle(.black)
             }
-
-            ForEach(viewModel.calibration.controlPoints) { gcp in
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(gcp.label).font(.subheadline.weight(.semibold))
-                            if gcp.isOutlier {
-                                Text("残差异常")
-                                    .font(.caption2.weight(.bold))
-                                    .padding(.horizontal, 6).padding(.vertical, 2)
-                                    .background(Color.red.opacity(0.25), in: Capsule())
-                                    .foregroundStyle(.red)
-                            }
-                        }
-                        if let proj = gcp.projected {
-                            Text(String(format: "E %.2f  N %.2f  H %.3f m", proj.easting, proj.northing, proj.orthometricHeight))
-                                .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
-                        } else if let geo = gcp.geodetic {
-                            Text(String(format: "%.6f°, %.6f°  H_ellip %.2f m", geo.latitude, geo.longitude, geo.ellipsoidalHeight))
-                                .font(.caption2).monospacedDigit().foregroundStyle(.secondary)
-                        } else {
-                            Text("点击右侧铅笔录入真实坐标或扫码导入")
-                                .font(.caption2).foregroundStyle(.orange)
-                        }
-                    }
-                    Spacer()
-                    if let res = gcp.residualMeters {
-                        Text(String(format: "%.1fcm", res * 100.0))
-                            .font(.caption.weight(.semibold)).monospacedDigit()
-                            .foregroundStyle(gcp.isOutlier ? .red : .teal)
-                    }
-                    Button { editingGCP = gcp } label: {
-                        Image(systemName: "pencil.circle").font(.title3).foregroundStyle(.secondary)
-                    }
-                    Button(role: .destructive) {
-                        Task { await viewModel.deleteControlPoint(id: gcp.id) }
+        } else {
+            // Clean unified render-mode switcher for completed models
+            HStack(spacing: 4) {
+                ForEach(TerrainRenderMode.allCases) { mode in
+                    Button {
+                        viewModel.setRenderMode(mode)
                     } label: {
-                        Image(systemName: "trash").font(.caption).foregroundStyle(.red.opacity(0.8))
+                        Text(mode.rawValue)
+                            .font(.subheadline.weight(.semibold))
+                            .frame(height: 36)
+                            .padding(.horizontal, 18)
+                            .background(
+                                Capsule().fill(viewModel.renderMode == mode ? Color.teal : Color.clear)
+                            )
+                            .foregroundStyle(viewModel.renderMode == mode ? .black : .white)
                     }
                 }
-                .padding(10)
-                .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
-                .onTapGesture { viewModel.focusOnControlPoint(gcp) }
             }
+            .padding(4)
+            .background(.ultraThinMaterial, in: Capsule())
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 24)
+    }
+
+    private func toastPill(_ text: String, isError: Bool) -> some View {
+        Text(text)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(isError ? .red : .teal)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: Capsule())
     }
 }

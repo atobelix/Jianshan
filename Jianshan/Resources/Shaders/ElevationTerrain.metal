@@ -24,9 +24,11 @@ static half3 hypsometricColor(float t) {
 }
 
 /// RealityKit CustomMaterial surface shader:
+/// Uses `model_position().y` (NOT `world_position().y`) so elevation colors and procedural
+/// contours stay strictly locked to the terrain mesh surface as the user rotates/tilts the model.
 /// custom_parameter() layout:
-///   x = minElevation (meters)
-///   y = maxElevation (meters)
+///   x = minElevation (model-space meters)
+///   y = maxElevation (model-space meters)
 ///   z = contourInterval (meters, e.g. 0.1 / 0.5 / 1.0)
 ///   w = flags (> 0.5 enables procedural contours)
 [[visible]]
@@ -37,18 +39,17 @@ void elevation_terrain_surface(realitykit::surface_parameters params) {
     float contourInterval = max(uniform.z, 0.05f);
     bool showContours = uniform.w > 0.5f;
 
-    // RealityKit Y-up world position mapped to elevation
-    float worldElev = params.geometry().world_position().y;
-    float normalizedElev = (worldElev - minElev) / (maxElev - minElev);
+    // Model-space local elevation so tint & contours move rigidly with the terrain
+    float localElev = params.geometry().model_position().y;
+    float normalizedElev = (localElev - minElev) / (maxElev - minElev);
     half3 baseColor = hypsometricColor(normalizedElev);
 
     if (showContours) {
-        // Screen-space derivative antialiased minor & major (5x) contour lines
-        float scaledMinor = worldElev / contourInterval;
+        float scaledMinor = localElev / contourInterval;
         float distMinor = abs(fract(scaledMinor - 0.5f) - 0.5f) / max(fwidth(scaledMinor), 1e-4f);
         float minorMask = 1.0f - smoothstep(0.65f, 1.45f, distMinor);
 
-        float scaledMajor = worldElev / (contourInterval * 5.0f);
+        float scaledMajor = localElev / (contourInterval * 5.0f);
         float distMajor = abs(fract(scaledMajor - 0.5f) - 0.5f) / max(fwidth(scaledMajor), 1e-4f);
         float majorMask = 1.0f - smoothstep(1.1f, 2.2f, distMajor);
 

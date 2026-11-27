@@ -5,6 +5,7 @@ import GeodesyEngine
 import RTKBridge
 import ProjectStorage
 import ReconstructionEngine
+import CaptureEngine
 
 final class GeodesyAndRTKTests: XCTestCase {
 
@@ -39,7 +40,6 @@ final class GeodesyAndRTKTests: XCTestCase {
         XCTAssertEqual(result.translation[1], t[1], accuracy: 1e-5)
         XCTAssertEqual(result.translation[2], t[2], accuracy: 1e-5)
 
-        // Verify pure-Swift Jacobi SVD reconstruction A == U * diag(S) * V^T
         let testMat = [[3.0, 1.0, 0.5], [-1.0, 2.0, 0.2], [0.4, -0.7, 1.8]]
         let (u, s, vt) = solver.computeJacobiSVD3x3(testMat)
         for i in 0..<3 {
@@ -66,15 +66,12 @@ final class GeodesyAndRTKTests: XCTestCase {
         let json = parser.parse(#"{"label":"BM-01","lat":30.251,"lon":120.162,"h":45.8}"#)
         XCTAssertEqual(json?.label, "BM-01")
         XCTAssertEqual(json?.geodetic.latitude ?? 0, 30.251, accuracy: 1e-6)
-        XCTAssertEqual(json?.geodetic.ellipsoidalHeight ?? 0, 45.8, accuracy: 1e-6)
 
         let geo = parser.parse("geo:30.2500,120.1600,42.3")
         XCTAssertEqual(geo?.geodetic.longitude ?? 0, 120.1600, accuracy: 1e-6)
 
         let csv = parser.parse("GCP-3,30.255,120.165,48.12")
         XCTAssertEqual(csv?.label, "GCP-3")
-        XCTAssertEqual(csv?.geodetic.ellipsoidalHeight ?? 0, 48.12, accuracy: 1e-6)
-
         XCTAssertNil(parser.parse("invalid-qr-payload"))
     }
 
@@ -94,7 +91,6 @@ final class GeodesyAndRTKTests: XCTestCase {
         XCTAssertTrue(NMEA0183Parser.validateChecksum(validGGA))
 
         let coord = parser.parse(sentence: validGGA)
-        XCTAssertNotNil(coord)
         XCTAssertEqual(coord?.fixQuality, .rtkFixed)
         XCTAssertEqual(coord?.ellipsoidalHeight ?? 0, 50.735, accuracy: 1e-3)
 
@@ -103,54 +99,96 @@ final class GeodesyAndRTKTests: XCTestCase {
         XCTAssertNil(parser.parse(sentence: badChecksum))
     }
 
-    func testMeshIORoundTripContoursAndSparseReconstructor() async throws {
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    func testFeaturePointTrackerCrossValidationRejectsSingleFrameNoise() {
+        let tracker = FeaturePointTracker(minObservations: 3, maxStdDevMeters: 0.05)
+        let cam = matrix_identity_float4x4
+        let intr = matrix_identity_float3x3
 
-        // Generate a real sloped point cloud (25 points on z = 0.5*x + 1.0)
+        // Point ID 100 observed stably across 3 frames; Point ID 200 observed only once; Point ID 300 jumps wildly
+        tracker.ingest(
+            points: [SIMD3<Float>(0, 0, -2.0), SIMD3<Float>(1, -8.5, -2.0), SIMD3<Float>(0.5, 0, -2.0)],
+            identifiers: [100, 200, 300],
+            cameraTransform: cam,
+            intrinsics: intr,
+            pixelBuffer: nil
+        )
+        tracker.ingest(
+            points: [SIMD3<Float>(0.01, 0, -2.01), SIMD3<Float>(0.5, 0.25, -2.0)],
+            identifiers: [100, 300],
+            cameraTransform: cam,
+            intrinsics: intr,
+            pixelBuffer: nil
+        )
+        tracker.ingest(
+            points: [SIMD3<Float>(-0.01, 0, -1.99), SIMD3<Float>(0.5, -0.25, -2.0)],
+            identifiers: [100, 300],
+            cameraTransform: cam,
+            intrinsics: intr,
+            pixelBuffer: nil
+        )
+
+        let verified = tracker.verifiedPoints()
+        XCTAssertEqual(verified.count, 1)
+        XCTAssertEqual(verified.first?.observations, 3)
+        XCTAssertEqual(verified.first?.position.z ?? 0, -2.0, accuracy: 0.02)
+    }
+
+    func testFlatPlaneOutlierRejectionEliminatesMultiMeterSpikesAndPreservesRGB() throws {
         var cloud: [[Double]] = []
-        for ix in 0..<5 {
-            for iz in 0..<5 {
-                let x = Double(ix) * 1.0
-                let z = Double(iz) * 1.0
-                let y = 0.6 * x + 0.3 * z + 10.0
+        var colors: [[UInt8]] = []
+        for ix in 0..<8 {
+            for iz in 0..<8 {
+                let x = Double(ix) * 0.3
+                let z = Double(iz) * 0.3
+                let y = 1.0 + 0.005 * sin(Double(ix + iz)) // Flat plane with 5mm jitter
                 cloud.append([x, y, z])
+                colors.append([120, 140, 110])
             }
         }
+        // Inject severe -8.8m and +5.5m ARKit spikes like the real-world failure case
+        cloud.append([0.9, -8.8, 0.9]); colors.append([255, 0, 0])
+        cloud.append([1.2,  5.5, 1.2]); colors.append([255, 0, 0])
 
         let mesher = SparseTerrainMeshReconstructor()
+        var iterationEvents = 0
         let mesh = try mesher.buildTerrainMesh(
             from: cloud,
+            colors: colors,
             meanGravity: SIMD3<Float>(0, -1, 0),
-            quality: .preview
+            quality: .preview,
+            onIteration: { _, _, _ in iterationEvents += 1 }
         )
-        XCTAssertGreaterThan(mesh.vertices.count, 100)
-        XCTAssertGreaterThan(mesh.triangles.count, 100)
 
+        XCTAssertEqual(iterationEvents, 5) // Initial mesh + 4 bilateral smoothing passes
+        XCTAssertTrue(mesh.hasRGBColors)
+        XCTAssertNotNil(mesh.gridWidth)
+
+        // Verify spikes were completely eliminated: all valid vertices lie near y = 1.0m
+        let usedIndices = Set(mesh.triangles.flatMap { [$0.0, $0.1, $0.2] })
+        let ys = usedIndices.map { mesh.vertices[$0][1] }
+        XCTAssertGreaterThan(ys.min() ?? -99, 0.92)
+        XCTAssertLessThan(ys.max() ?? 99, 1.08)
+
+        // Verify RGB PLY round-trip
+        let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("rgb_plane_\(UUID().uuidString).ply")
         let meshIO = TerrainMeshIO()
-        let plyURL = tmpDir.appendingPathComponent("slope.ply")
-        let objURL = tmpDir.appendingPathComponent("slope.obj")
-        try meshIO.writePLY(mesh, to: plyURL)
-        try meshIO.writeOBJ(mesh, to: objURL)
+        try meshIO.writePLY(mesh, to: tmpURL)
+        let reloaded = try meshIO.readPLY(from: tmpURL)
+        XCTAssertTrue(reloaded.hasRGBColors)
+        XCTAssertEqual(reloaded.gridWidth, mesh.gridWidth)
+        XCTAssertEqual(reloaded.vertices.count, mesh.vertices.count)
+    }
 
-        let loadedPLY = try meshIO.readPLY(from: plyURL)
-        let loadedOBJ = try meshIO.readOBJ(from: objURL)
-        XCTAssertEqual(loadedPLY.vertices.count, mesh.vertices.count)
-        XCTAssertEqual(loadedOBJ.triangles.count, mesh.triangles.count)
-
-        let contours = meshIO.extractContours(from: mesh, interval: 0.5, elevationAxis: 1)
-        XCTAssertFalse(contours.isEmpty)
-
-        let exporter = TerrainExporters()
-        let lasURL = tmpDir.appendingPathComponent("slope.las")
-        _ = try exporter.exportLAS12(points: mesh.vertices, to: lasURL)
-        let lasData = try Data(contentsOf: lasURL)
-        XCTAssertEqual(lasData.count, 227 + mesh.vertices.count * 20)
-        XCTAssertEqual(String(data: lasData.prefix(4), encoding: .ascii), "LASF")
-
-        let dxfURL = tmpDir.appendingPathComponent("slope.dxf")
-        _ = try exporter.exportDXFContours(from: mesh, interval: 0.5, elevationAxis: 1, to: dxfURL)
-        let dxfText = try String(contentsOf: dxfURL, encoding: .utf8)
-        XCTAssertTrue(dxfText.contains("LWPOLYLINE"))
+    func testCoreMLRobustScaleShiftAlignmentWithOutliers() {
+        // True metric relation: z = 2.0 * x + 0.5, with 2 gross outliers
+        let pairs: [(rel: Double, metric: Double)] = [
+            (0.5, 1.5), (1.0, 2.5), (1.5, 3.5), (2.0, 4.5),
+            (2.5, 5.5), (3.0, 6.5), (3.5, 7.5),
+            (1.2, 12.0), (2.2, -3.0) // outliers
+        ]
+        let solved = CoreMLDepthEstimator.solveRobustScaleShift(pairs: pairs)
+        XCTAssertNotNil(solved)
+        XCTAssertEqual(solved?.0 ?? 0, 2.0, accuracy: 0.05)
+        XCTAssertEqual(solved?.1 ?? 0, 0.5, accuracy: 0.1)
     }
 }

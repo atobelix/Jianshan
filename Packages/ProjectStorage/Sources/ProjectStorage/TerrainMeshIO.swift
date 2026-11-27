@@ -1,7 +1,8 @@
 import Foundation
 import JianshanDomain
 
-/// Real ASCII PLY & Wavefront OBJ mesh reader/writer and Marching Squares contour extractor.
+/// Real ASCII PLY & Wavefront OBJ mesh reader/writer with RGB vertex color support
+/// and exact triangle-plane contour extraction.
 public struct TerrainMeshIO: Sendable {
     public init() {}
 
@@ -10,6 +11,9 @@ public struct TerrainMeshIO: Sendable {
         let lines = content.components(separatedBy: .newlines)
         var vertexCount = 0
         var faceCount = 0
+        var hasRGB = false
+        var gridW: Int?
+        var gridH: Int?
         var headerEndIdx = 0
 
         for (idx, raw) in lines.enumerated() {
@@ -18,6 +22,14 @@ public struct TerrainMeshIO: Sendable {
                 vertexCount = Int(line.dropFirst("element vertex ".count)) ?? 0
             } else if line.hasPrefix("element face ") {
                 faceCount = Int(line.dropFirst("element face ".count)) ?? 0
+            } else if line == "property uchar red" {
+                hasRGB = true
+            } else if line.hasPrefix("comment grid ") {
+                let dims = line.dropFirst("comment grid ".count).split(separator: " ")
+                if dims.count == 2 {
+                    gridW = Int(dims[0])
+                    gridH = Int(dims[1])
+                }
             } else if line == "end_header" {
                 headerEndIdx = idx + 1
                 break
@@ -25,9 +37,11 @@ public struct TerrainMeshIO: Sendable {
         }
 
         var vertices: [[Double]] = []
+        var colors: [[UInt8]] = []
         vertices.reserveCapacity(vertexCount)
-        var cursor = headerEndIdx
+        if hasRGB { colors.reserveCapacity(vertexCount) }
 
+        var cursor = headerEndIdx
         while cursor < lines.count && vertices.count < vertexCount {
             let parts = lines[cursor].split(whereSeparator: \.isWhitespace)
             cursor += 1
@@ -36,6 +50,12 @@ public struct TerrainMeshIO: Sendable {
                let y = Double(parts[1]),
                let z = Double(parts[2]) {
                 vertices.append([x, y, z])
+                if hasRGB && parts.count >= 6,
+                   let r = UInt8(parts[3]),
+                   let g = UInt8(parts[4]),
+                   let b = UInt8(parts[5]) {
+                    colors.append([r, g, b])
+                }
             }
         }
 
@@ -56,26 +76,50 @@ public struct TerrainMeshIO: Sendable {
             }
         }
 
-        return TerrainMesh(vertices: vertices, triangles: triangles)
+        return TerrainMesh(
+            vertices: vertices,
+            triangles: triangles,
+            vertexColors: colors.count == vertices.count ? colors : [],
+            gridWidth: gridW,
+            gridHeight: gridH
+        )
     }
 
     public func writePLY(_ mesh: TerrainMesh, to url: URL) throws {
+        let includeRGB = mesh.hasRGBColors
         var lines: [String] = [
             "ply",
-            "format ascii 1.0",
+            "format ascii 1.0"
+        ]
+        if let gw = mesh.gridWidth, let gh = mesh.gridHeight {
+            lines.append("comment grid \(gw) \(gh)")
+        }
+        lines.append(contentsOf: [
             "element vertex \(mesh.vertices.count)",
             "property double x",
             "property double y",
             "property double z"
-        ]
+        ])
+        if includeRGB {
+            lines.append(contentsOf: [
+                "property uchar red",
+                "property uchar green",
+                "property uchar blue"
+            ])
+        }
         if !mesh.triangles.isEmpty {
             lines.append("element face \(mesh.triangles.count)")
             lines.append("property list uchar int vertex_indices")
         }
         lines.append("end_header")
 
-        for v in mesh.vertices {
-            lines.append(String(format: "%.6f %.6f %.6f", v[0], v[1], v[2]))
+        for (idx, v) in mesh.vertices.enumerated() {
+            if includeRGB {
+                let c = mesh.vertexColors[idx]
+                lines.append(String(format: "%.6f %.6f %.6f %u %u %u", v[0], v[1], v[2], c[0], c[1], c[2]))
+            } else {
+                lines.append(String(format: "%.6f %.6f %.6f", v[0], v[1], v[2]))
+            }
         }
         for (a, b, c) in mesh.triangles {
             lines.append("3 \(a) \(b) \(c)")
@@ -87,17 +131,36 @@ public struct TerrainMeshIO: Sendable {
     public func readOBJ(from url: URL) throws -> TerrainMesh {
         let content = try String(contentsOf: url, encoding: .utf8)
         var vertices: [[Double]] = []
+        var colors: [[UInt8]] = []
         var triangles: [(Int, Int, Int)] = []
+        var gridW: Int?
+        var gridH: Int?
 
         for raw in content.components(separatedBy: .newlines) {
             let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("v ") {
+            if line.hasPrefix("# grid ") {
+                let dims = line.dropFirst("# grid ".count).split(separator: " ")
+                if dims.count == 2 {
+                    gridW = Int(dims[0])
+                    gridH = Int(dims[1])
+                }
+            } else if line.hasPrefix("v ") {
                 let parts = line.split(whereSeparator: \.isWhitespace)
                 if parts.count >= 4,
                    let x = Double(parts[1]),
                    let y = Double(parts[2]),
                    let z = Double(parts[3]) {
                     vertices.append([x, y, z])
+                    if parts.count >= 7,
+                       let r = Double(parts[4]),
+                       let g = Double(parts[5]),
+                       let b = Double(parts[6]) {
+                        colors.append([
+                            UInt8(clamping: Int((r * 255.0).rounded())),
+                            UInt8(clamping: Int((g * 255.0).rounded())),
+                            UInt8(clamping: Int((b * 255.0).rounded()))
+                        ])
+                    }
                 }
             } else if line.hasPrefix("f ") {
                 let parts = line.split(whereSeparator: \.isWhitespace).dropFirst()
@@ -112,14 +175,33 @@ public struct TerrainMeshIO: Sendable {
                 }
             }
         }
-        return TerrainMesh(vertices: vertices, triangles: triangles)
+        return TerrainMesh(
+            vertices: vertices,
+            triangles: triangles,
+            vertexColors: colors.count == vertices.count ? colors : [],
+            gridWidth: gridW,
+            gridHeight: gridH
+        )
     }
 
     public func writeOBJ(_ mesh: TerrainMesh, to url: URL) throws {
         var lines: [String] = ["# Jianshan Calibrated Terrain Mesh"]
-        lines.reserveCapacity(mesh.vertices.count + mesh.triangles.count + 2)
-        for v in mesh.vertices {
-            lines.append(String(format: "v %.6f %.6f %.6f", v[0], v[1], v[2]))
+        if let gw = mesh.gridWidth, let gh = mesh.gridHeight {
+            lines.append("# grid \(gw) \(gh)")
+        }
+        lines.reserveCapacity(mesh.vertices.count + mesh.triangles.count + 4)
+        let includeRGB = mesh.hasRGBColors
+        for (idx, v) in mesh.vertices.enumerated() {
+            if includeRGB {
+                let c = mesh.vertexColors[idx]
+                lines.append(String(
+                    format: "v %.6f %.6f %.6f %.4f %.4f %.4f",
+                    v[0], v[1], v[2],
+                    Double(c[0]) / 255.0, Double(c[1]) / 255.0, Double(c[2]) / 255.0
+                ))
+            } else {
+                lines.append(String(format: "v %.6f %.6f %.6f", v[0], v[1], v[2]))
+            }
         }
         for (a, b, c) in mesh.triangles {
             lines.append("f \(a + 1) \(b + 1) \(c + 1)")
@@ -127,8 +209,7 @@ public struct TerrainMeshIO: Sendable {
         try (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 
-    /// Extracts real contour polylines directly from a triangulated mesh using exact
-    /// triangle-plane intersection segments chained into continuous polylines.
+    /// Extracts real contour polylines directly from a triangulated mesh via triangle-plane slicing.
     public func extractContours(
         from mesh: TerrainMesh,
         interval: Double,
@@ -154,10 +235,7 @@ public struct TerrainMeshIO: Sendable {
 
             for (i0, i1, i2) in mesh.triangles {
                 guard i0 < mesh.vertices.count, i1 < mesh.vertices.count, i2 < mesh.vertices.count else { continue }
-                let v0 = mesh.vertices[i0]
-                let v1 = mesh.vertices[i1]
-                let v2 = mesh.vertices[i2]
-                let verts = [v0, v1, v2]
+                let verts = [mesh.vertices[i0], mesh.vertices[i1], mesh.vertices[i2]]
                 let edges = [(0, 1), (1, 2), (2, 0)]
                 var crossings: [(Double, Double)] = []
 

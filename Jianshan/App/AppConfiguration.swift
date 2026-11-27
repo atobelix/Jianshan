@@ -9,14 +9,19 @@ public enum GNSSSourceKind: String, CaseIterable, Identifiable, Codable, Sendabl
     case tcpRTK = "TCP Socket RTK (方案 B)"
 
     public var id: String { rawValue }
+
+    public var isExternalLiveRTK: Bool {
+        self == .bleRTK || self == .tcpRTK
+    }
 }
 
 /// Persistent user configuration for RTK data sources, CRS defaults, and optional cloud COLMAP endpoint.
 @MainActor
 @Observable
 public final class AppConfiguration {
-    public var showRTKStatusCapsule: Bool = true
-    public var gnssSourceKind: GNSSSourceKind = .mockNMEA
+    /// Only shown when an external live RTK receiver (BLE/TCP) is explicitly configured.
+    public var showRTKStatusCapsule: Bool = false
+    public var gnssSourceKind: GNSSSourceKind = .manual
     public var tcpHost: String = "192.168.43.1"
     public var tcpPort: UInt16 = 9001
     public var enableCloudCOLMAP: Bool = false
@@ -29,6 +34,7 @@ public final class AppConfiguration {
         if let raw = defaults.string(forKey: "js.gnssSourceKind"),
            let kind = GNSSSourceKind(rawValue: raw) {
             self.gnssSourceKind = kind
+            self.showRTKStatusCapsule = kind.isExternalLiveRTK
         }
         if let host = defaults.string(forKey: "js.tcpHost"), !host.isEmpty {
             self.tcpHost = host
@@ -48,5 +54,6 @@ public final class AppConfiguration {
         defaults.set(Int(tcpPort), forKey: "js.tcpPort")
         defaults.set(enableCloudCOLMAP, forKey: "js.enableCloudCOLMAP")
         defaults.set(cloudCOLMAPEndpoint, forKey: "js.cloudCOLMAPEndpoint")
+        self.showRTKStatusCapsule = gnssSourceKind.isExternalLiveRTK
     }
 }

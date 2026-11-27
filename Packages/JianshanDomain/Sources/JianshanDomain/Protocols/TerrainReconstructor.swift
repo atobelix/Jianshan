@@ -2,8 +2,10 @@ import Foundation
 
 public enum ReconstructionStage: String, Sendable, Equatable {
     case preparing
+    case filteringOutliers
     case matchingFeatures
     case denseReconstruction
+    case smoothingIterations
     case texturing
     case pausedForThermal
     case completed
@@ -13,22 +15,32 @@ public enum ReconstructionStage: String, Sendable, Equatable {
 public struct ReconstructionProgress: Sendable, Equatable {
     public let fractionCompleted: Double
     public let stage: ReconstructionStage
+    public let iterationIndex: Int?
+    public let totalIterations: Int?
     public let estimatedRemainingSeconds: TimeInterval?
     public let message: String
     public let outputModelURL: URL?
+    /// Intermediate 3D mesh emitted during iterative refinement for live 3D viewport visualization.
+    public let previewMesh: TerrainMesh?
 
     public init(
         fractionCompleted: Double,
         stage: ReconstructionStage,
+        iterationIndex: Int? = nil,
+        totalIterations: Int? = nil,
         estimatedRemainingSeconds: TimeInterval? = nil,
         message: String,
-        outputModelURL: URL? = nil
+        outputModelURL: URL? = nil,
+        previewMesh: TerrainMesh? = nil
     ) {
         self.fractionCompleted = fractionCompleted
         self.stage = stage
+        self.iterationIndex = iterationIndex
+        self.totalIterations = totalIterations
         self.estimatedRemainingSeconds = estimatedRemainingSeconds
         self.message = message
         self.outputModelURL = outputModelURL
+        self.previewMesh = previewMesh
     }
 }
 
@@ -42,9 +54,9 @@ public enum ReconstructionError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .deviceNotSupported:
-            return "当前设备不支持端侧 Object Capture 摄影建模，请切换至云端建模引擎。"
+            return "当前设备不支持端侧 Object Capture，且未找到可用的扫描点云。"
         case .insufficientFrames(let minCount):
-            return "有效关键帧不足（至少需要 \(minCount) 张照片）。"
+            return "有效关键帧或稳定特征点不足（建议至少采集 \(minCount) 帧以上）。"
         case .thermalShutdown:
             return "设备温度过高，重建已自动暂停，请散热后继续。"
         case .sessionFailed(let reason):
