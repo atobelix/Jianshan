@@ -44,6 +44,20 @@ chmod +x scripts/setup_macos.sh
 
 仓库已内置 `.github/workflows/ios-build.yml`（基于 `macos-15` 运行环境）。将代码推送到 GitHub 后，Actions 会自动执行 `xcodegen generate`、iOS Simulator 编译以及 `JianshanTests` 单元测试。
 
+### 方式 3：Windows 侧载到真机（无需 Mac，免费 Apple ID）
+
+`.github/workflows/ios-ipa.yml` 会在云端产出**未签名 IPA**（`Build Unsigned IPA` → Run workflow → 下载 `Jianshan-unsigned-ipa` artifact），再在 Windows 上用 Sideloadly 以你自己的 Apple ID 现场重签安装：
+
+```
+xcodebuild archive (CODE_SIGNING_ALLOWED=NO) → Payload/*.app → zip → .ipa
+        ↓ 下载
+Sideloadly（读取设备 UDID → 注册 App ID → 申请免费证书 → 重签 → 安装）
+```
+
+- 免费账号限制：签名 **7 天**有效、同时最多 **3 个**自签 App、每 7 天 10 个 App ID。
+- iPhone 需开启「设置 → 隐私与安全性 → 开发者模式」，安装后在「通用 → VPN与设备管理」信任证书。
+- Windows 端需有 Apple Mobile Device Service（安装 Apple Devices 或 iTunes 时自带），Sideloadly 通过 `127.0.0.1:27015` 与设备通信。
+
 ### 可选增强：接入 C++ PROJ / OpenCV AprilTag
 
 * `GeodesyEngine` 已内置纯 Swift 高精度 UTM / CGCS2000 投影与 EGM2008 网格插值；如需接入完整 C++ `PROJ.xcframework` 或 `OpenCV2.xcframework`，只需将二进制 framework 放入 `Packages/GeodesyEngine/` 并在 `GeodesyEngineService` / `DefaultFiducialDetector` 中替换实现即可，Domain 与 UI 层零改动。
