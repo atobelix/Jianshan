@@ -6,6 +6,7 @@ import AVFoundation
 import UIKit
 import simd
 import JianshanDomain
+import GeodesyEngine
 
 public struct CaptureTelemetry: Sendable {
     public var capturedFrames: Int
