@@ -35,9 +35,10 @@ public final class TerrainSceneController {
     private let meshIO = TerrainMeshIO()
 
     private var yaw: Float = 0.0
-    private var pitch: Float = 0.35
+    private var pitch: Float = 0.42
     private var zoomScale: Float = 1.0
     private var panOffset: SIMD3<Float> = .zero
+    private var meshCenterOffset: SIMD3<Float> = .zero
 
     public var minElevation: Float = 0.0
     public var maxElevation: Float = 5.0
@@ -136,6 +137,7 @@ public final class TerrainSceneController {
                     pbr.baseColor = .init(texture: .init(tex))
                     pbr.roughness = 0.85
                     pbr.metallic = 0.0
+                    pbr.faceCulling = .none
                     self.realColorMaterial = pbr
                 }
             }
@@ -144,17 +146,25 @@ public final class TerrainSceneController {
                 var fallback = PhysicallyBasedMaterial()
                 fallback.baseColor = .init(tint: UIColor(red: 0.52, green: 0.55, blue: 0.53, alpha: 1.0))
                 fallback.roughness = 0.85
+                fallback.faceCulling = .none
                 self.realColorMaterial = fallback
             }
 
             if let resource = try? MeshResource.generate(from: [descriptor]) {
                 let entity = ModelEntity(mesh: resource)
                 entity.generateCollisionShapes(recursive: false)
+                // Auto-center terrain around its bounding box center & auto-fit scale on screen
+                let bounds = entity.visualBounds(relativeTo: entity)
+                self.meshCenterOffset = bounds.center
+                entity.position = -bounds.center
+                let extent = max(bounds.extents.x, max(bounds.extents.z, 0.2))
+                self.zoomScale = simd_clamp(1.35 / extent, 0.25, 4.0)
                 terrainEntity = entity
                 terrainRoot.addChild(entity)
                 hasLoadedModel = true
                 buildHypsometricMaterial()
                 applyActiveMaterial()
+                applyCameraTransform()
             }
         } else {
             let cloudRoot = ModelEntity()
@@ -235,7 +245,7 @@ public final class TerrainSceneController {
                 Float(gcp.localPosition[0]),
                 Float(gcp.localPosition[1]),
                 Float(gcp.localPosition[2])
-            )
+            ) - meshCenterOffset
             gcpPinContainer.addChild(pin)
         }
     }
@@ -292,6 +302,7 @@ public final class TerrainSceneController {
         )
         if var material = try? CustomMaterial(surfaceShader: surfaceShader, lightingModel: .lit) {
             material.custom.value = SIMD4<Float>(minElevation, maxElevation, contourInterval, showContours ? 1.0 : 0.0)
+            material.faceCulling = .none
             self.hypsometricMaterial = material
         }
     }

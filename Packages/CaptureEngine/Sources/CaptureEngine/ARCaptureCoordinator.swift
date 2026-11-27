@@ -274,8 +274,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     private func emitTelemetry(frameCount: Int, warning: CaptureQualityWarning?, overlap: Double) {
         let thermal = ProcessInfo.processInfo.thermalState
         let finalWarning = (thermal == .serious || thermal == .critical) ? .thermalHigh : warning
-        let verifiedCount = pointTracker.verifiedPoints().count
-        let area = pointTracker.estimatedCoverageAreaSqMeters()
+        let stats = pointTracker.fastStats()
         onTelemetryUpdate?(CaptureTelemetry(
             capturedFrames: frameCount,
             warning: finalWarning,
@@ -283,8 +282,8 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             estimatedOverlap: overlap,
             thermalState: thermal,
             detectedTagIDs: Array(detectedTagIDs).sorted(),
-            verifiedPointCount: verifiedCount,
-            coverageAreaSqMeters: area
+            verifiedPointCount: stats.verifiedCount,
+            coverageAreaSqMeters: stats.coverageAreaSqMeters
         ))
     }
 

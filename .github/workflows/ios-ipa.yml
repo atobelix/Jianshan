@@ -26,6 +26,11 @@ jobs:
       - name: Install XcodeGen
         run: brew install xcodegen
 
+      - name: Bundle Apple Core ML Depth Anything V2 (ANE)
+        run: |
+          chmod +x scripts/fetch_depth_model.sh
+          ./scripts/fetch_depth_model.sh
+
       - name: Generate Xcode Project
         run: xcodegen generate
 
@@ -49,6 +54,10 @@ jobs:
           set -euo pipefail
           APP="$RUNNER_TEMP/Jianshan.xcarchive/Products/Applications/Jianshan.app"
           test -d "$APP" || { echo "::error::archive did not produce Jianshan.app"; exit 1; }
+          if [[ -d "Jianshan/Resources/Models/DepthAnythingV2SmallF16.mlmodelc" && ! -d "$APP/DepthAnythingV2SmallF16.mlmodelc" ]]; then
+            cp -R "Jianshan/Resources/Models/DepthAnythingV2SmallF16.mlmodelc" "$APP/"
+          fi
+          test -d "$APP/DepthAnythingV2SmallF16.mlmodelc" || { echo "::error::DepthAnythingV2SmallF16.mlmodelc missing from Jianshan.app"; exit 1; }
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
           cd "$RUNNER_TEMP/ipa"

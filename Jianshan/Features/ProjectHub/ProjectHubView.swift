@@ -53,7 +53,15 @@ public struct ProjectHubView: View {
                 }
 
                 Button {
-                    showingNewProjectSheet = true
+                    Task {
+                        if let created = await viewModel.createNewProject(
+                            name: "",
+                            crs: container.configuration.defaultCRS,
+                            modelContext: modelContext
+                        ) {
+                            activeCaptureProject = created
+                        }
+                    }
                 } label: {
                     Label("新建扫描", systemImage: "viewfinder.circle.fill")
                         .font(.headline)

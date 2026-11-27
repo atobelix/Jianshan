@@ -13,6 +13,10 @@ if ! command -v xcodegen >/dev/null 2>&1; then
   brew install xcodegen
 fi
 
+echo "正在拉取并编译苹果官方 Core ML 深度模型 (DepthAnythingV2SmallF16)..."
+chmod +x scripts/fetch_depth_model.sh
+./scripts/fetch_depth_model.sh || echo "提示：模型下载跳过，应用将自动使用多帧交叉验证点云构网。"
+
 echo "正在根据 project.yml 生成 Jianshan.xcodeproj..."
 xcodegen generate
 

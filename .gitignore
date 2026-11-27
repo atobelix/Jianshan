@@ -26,6 +26,9 @@ DerivedData/
 *.p12
 *.mobileprovision
 
+# Compiled Core ML model fetched automatically during IPA build / macOS setup
+Jianshan/Resources/Models/
+
 # Local upload & packaging notes
 上传流程.md
 侧载指南.md

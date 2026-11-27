@@ -15,23 +15,35 @@ public struct VerifiedColoredPoint: Sendable, Equatable {
     }
 }
 
-/// Online tracker keyed by ARKit `rawFeaturePoints.identifiers` (`UInt64`).
-/// Continuously refines each 3D point's position across frames using Welford running mean & variance,
-/// rejects single-frame depth spikes (`observations < minObservations` or `stdDev > maxStdDevMeters`),
-/// and samples real RGB color from the camera's YCbCr pixel buffer.
+/// Thread-safe online tracker keyed by ARKit `rawFeaturePoints.identifiers` (`UInt64`).
+/// Features O(1) incremental verified point & coverage area counters, periodic eviction of stale
+/// single-frame noise (bounded RAM), and real RGB sampling from camera YCbCr frames.
 public final class FeaturePointTracker: @unchecked Sendable {
     private struct TrackState {
         var count: Int
         var mean: SIMD3<Float>
-        var m2: Float // Sum of squared distances from running mean
+        var m2: Float
         var colorSum: SIMD3<Float>
         var colorCount: Int
+        var lastFrameIndex: Int
+        var isVerified: Bool
     }
 
+    private struct CellKey: Hashable {
+        let x: Int32
+        let z: Int32
+    }
+
+    private let lock = NSLock()
     private var tracks: [UInt64: TrackState] = [:]
+    private var coveredCells: Set<CellKey> = []
+    private var verifiedCount: Int = 0
+    private var ingestSequence: Int = 0
+
     private let minObservations: Int
     private let maxStdDevMeters: Float
     private let maxCameraDistanceMeters: Float
+    private let cellSizeMeters: Float = 0.25
 
     public init(
         minObservations: Int = 3,
@@ -44,10 +56,22 @@ public final class FeaturePointTracker: @unchecked Sendable {
     }
 
     public func reset() {
+        lock.lock()
+        defer { lock.unlock() }
         tracks.removeAll(keepingCapacity: false)
+        coveredCells.removeAll(keepingCapacity: false)
+        verifiedCount = 0
+        ingestSequence = 0
     }
 
-    /// Updates tracked feature points with a new ARFrame's points, identifiers, camera pose, and pixel buffer.
+    /// O(1) telemetry snapshot safe to call from any thread without scanning all tracked points.
+    public func fastStats() -> (verifiedCount: Int, coverageAreaSqMeters: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        let area = Double(coveredCells.count) * Double(cellSizeMeters * cellSizeMeters)
+        return (verifiedCount, area)
+    }
+
     public func ingest(
         points: [SIMD3<Float>],
         identifiers: [UInt64],
@@ -88,13 +112,18 @@ public final class FeaturePointTracker: @unchecked Sendable {
             }
         }
 
+        lock.lock()
+        defer { lock.unlock() }
+        ingestSequence += 1
+        let seq = ingestSequence
+
         for i in 0..<count {
             let pt = points[i]
             let dist = simd_distance(pt, camPos)
             guard dist > 0.15 && dist < maxCameraDistanceMeters else { continue }
 
             let id = identifiers[i]
-            let sampledRGB: SIMD3<Float>? = sampleRGB(
+            let sampledRGB = sampleRGB(
                 worldPoint: pt,
                 worldToCam: worldToCam,
                 intrinsics: intrinsics,
@@ -103,11 +132,11 @@ public final class FeaturePointTracker: @unchecked Sendable {
             )
 
             if var state = tracks[id] {
-                // Reject sudden gross ARKit relocalization jump (> 0.35m from established mean)
                 if state.count >= 2 && simd_distance(pt, state.mean) > 0.35 {
                     continue
                 }
                 state.count += 1
+                state.lastFrameIndex = seq
                 let delta = pt - state.mean
                 state.mean += delta / Float(state.count)
                 let delta2 = pt - state.mean
@@ -116,6 +145,19 @@ public final class FeaturePointTracker: @unchecked Sendable {
                     state.colorSum += rgb
                     state.colorCount += 1
                 }
+
+                let variance = state.m2 / Float(max(1, state.count - 1))
+                let nowVerified = state.count >= minObservations && sqrt(max(0, variance)) <= maxStdDevMeters
+                if nowVerified && !state.isVerified {
+                    verifiedCount += 1
+                    coveredCells.insert(CellKey(
+                        x: Int32(floor(state.mean.x / cellSizeMeters)),
+                        z: Int32(floor(state.mean.z / cellSizeMeters))
+                    ))
+                } else if !nowVerified && state.isVerified {
+                    verifiedCount = max(0, verifiedCount - 1)
+                }
+                state.isVerified = nowVerified
                 tracks[id] = state
             } else {
                 tracks[id] = TrackState(
@@ -123,23 +165,27 @@ public final class FeaturePointTracker: @unchecked Sendable {
                     mean: pt,
                     m2: 0.0,
                     colorSum: sampledRGB ?? .zero,
-                    colorCount: sampledRGB != nil ? 1 : 0
+                    colorCount: sampledRGB != nil ? 1 : 0,
+                    lastFrameIndex: seq,
+                    isVerified: false
                 )
             }
         }
+
+        // Bound memory on long scans by periodically evicting stale 1-observation transient noise
+        if seq % 60 == 0 && tracks.count > 18_000 {
+            let staleCutoff = seq - 45
+            tracks = tracks.filter { $0.value.count >= 2 || $0.value.lastFrameIndex >= staleCutoff }
+        }
     }
 
-    /// Returns only cross-validated points (observed >= `minObservations` with converged positional variance).
     public func verifiedPoints() -> [VerifiedColoredPoint] {
+        lock.lock()
+        defer { lock.unlock() }
         var result: [VerifiedColoredPoint] = []
-        result.reserveCapacity(tracks.count / 2)
+        result.reserveCapacity(verifiedCount)
 
-        for state in tracks.values {
-            guard state.count >= minObservations else { continue }
-            let variance = state.m2 / Float(max(1, state.count - 1))
-            let stdDev = sqrt(max(0, variance))
-            guard stdDev <= maxStdDevMeters else { continue }
-
+        for state in tracks.values where state.isVerified {
             let rgb: SIMD3<UInt8>
             if state.colorCount > 0 {
                 let avg = state.colorSum / Float(state.colorCount)
@@ -156,20 +202,6 @@ public final class FeaturePointTracker: @unchecked Sendable {
         return result
     }
 
-    /// Estimates horizontal covered area in square meters using 25cm x 25cm spatial cells.
-    public func estimatedCoverageAreaSqMeters() -> Double {
-        struct Cell: Hashable { let x: Int32; let z: Int32 }
-        var cells: Set<Cell> = []
-        let cellSize: Float = 0.25
-        for state in tracks.values where state.count >= minObservations {
-            cells.insert(Cell(
-                x: Int32(floor(state.mean.x / cellSize)),
-                z: Int32(floor(state.mean.z / cellSize))
-            ))
-        }
-        return Double(cells.count) * Double(cellSize * cellSize)
-    }
-
     private func sampleRGB(
         worldPoint: SIMD3<Float>,
         worldToCam: simd_float4x4,
@@ -179,7 +211,6 @@ public final class FeaturePointTracker: @unchecked Sendable {
     ) -> SIMD3<Float>? {
         guard let yBase, let cbcrBase, yWidth > 0, yHeight > 0 else { return nil }
         let camH = worldToCam * SIMD4<Float>(worldPoint.x, worldPoint.y, worldPoint.z, 1.0)
-        // ARKit camera looks down -Z
         guard camH.z < -0.1 else { return nil }
         let proj = intrinsics * SIMD3<Float>(camH.x / (-camH.z), -camH.y / (-camH.z), 1.0)
         let u = Int(proj.x.rounded())
@@ -193,7 +224,6 @@ public final class FeaturePointTracker: @unchecked Sendable {
         let cb = Float(cbcrBase[cbcrOffset]) - 128.0
         let cr = Float(cbcrBase[cbcrOffset + 1]) - 128.0
 
-        // ITU-R BT.601 full-range YCbCr -> RGB
         let r = min(max(yVal + 1.402 * cr, 0.0), 255.0)
         let g = min(max(yVal - 0.344136 * cb - 0.714136 * cr, 0.0), 255.0)
         let b = min(max(yVal + 1.772 * cb, 0.0), 255.0)
