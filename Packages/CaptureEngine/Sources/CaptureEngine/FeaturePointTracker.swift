@@ -179,13 +179,18 @@ public final class FeaturePointTracker: @unchecked Sendable {
         }
     }
 
-    public func verifiedPoints() -> [VerifiedColoredPoint] {
+    public func verifiedPoints(maxCount: Int? = nil) -> [VerifiedColoredPoint] {
         lock.lock()
         defer { lock.unlock() }
+        let limit = maxCount ?? Int.max
+        let strideStep = (limit < verifiedCount && limit > 0) ? max(1, verifiedCount / limit) : 1
         var result: [VerifiedColoredPoint] = []
-        result.reserveCapacity(verifiedCount)
+        result.reserveCapacity(min(verifiedCount, limit))
 
+        var seen = 0
         for state in tracks.values where state.isVerified {
+            defer { seen += 1 }
+            if strideStep > 1 && (seen % strideStep != 0) { continue }
             let rgb: SIMD3<UInt8>
             if state.colorCount > 0 {
                 let avg = state.colorSum / Float(state.colorCount)
@@ -198,6 +203,7 @@ public final class FeaturePointTracker: @unchecked Sendable {
                 rgb = SIMD3<UInt8>(148, 152, 146)
             }
             result.append(VerifiedColoredPoint(position: state.mean, color: rgb, observations: state.count))
+            if result.count >= limit { break }
         }
         return result
     }

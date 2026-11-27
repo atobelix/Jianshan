@@ -280,4 +280,45 @@ final class GeodesyAndRTKTests: XCTestCase {
         )
         XCTAssertTrue(lingered.shouldCapture)
     }
+
+    func testAutoCGCS2000Zone3FromLongitude() {
+        XCTAssertEqual(
+            CoordinateReferenceSystem.autoCGCS2000Zone3(forLongitude: 120.16),
+            .cgcs2000GaussKruger3(zone: 40)
+        )
+        XCTAssertEqual(
+            CoordinateReferenceSystem.autoCGCS2000Zone3(forLongitude: 117.0),
+            .cgcs2000GaussKruger3(zone: 39)
+        )
+        XCTAssertEqual(
+            CoordinateReferenceSystem.autoCGCS2000Zone3(forLongitude: .nan),
+            .cgcs2000GaussKruger3(zone: 39)
+        )
+    }
+
+    func testEstimatedAprilTagControlPointExcludedFromUmeyamaFitting() {
+        let service = GeodesyEngineService()
+        let estimatedTag = ControlPoint(
+            label: "Tag-7（待标定）",
+            tagID: 7,
+            localPosition: [0, 0, -1.5],
+            projected: ProjectedCoordinate(easting: 500_000, northing: 3_348_000, orthometricHeight: 40),
+            isEnabled: true,
+            isEstimated: true,
+            source: .aprilTag
+        )
+        XCTAssertFalse(estimatedTag.isEnabled, "Estimated AprilTag sightings must default to disabled")
+
+        let validA = ControlPoint(
+            label: "GCP-1",
+            localPosition: [0, 0, 0],
+            projected: ProjectedCoordinate(easting: 500_000, northing: 3_348_000, orthometricHeight: 40)
+        )
+        let validB = ControlPoint(
+            label: "GCP-2",
+            localPosition: [2, 0, 0],
+            projected: ProjectedCoordinate(easting: 500_002, northing: 3_348_000, orthometricHeight: 40)
+        )
+        XCTAssertThrowsError(try service.solveUmeyama(controlPoints: [validA, validB, estimatedTag]))
+    }
 }

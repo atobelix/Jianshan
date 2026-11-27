@@ -39,6 +39,16 @@ public enum CoordinateReferenceSystem: Codable, Sendable, Equatable, Hashable {
             return "CGCS2000 / 3°带 \(zone) (EPSG:\(epsgCode))"
         }
     }
+
+    /// Derives the standard CGCS2000 3-degree Gauss-Kruger zone from longitude (e.g. 120°E -> zone 40),
+    /// falling back to zone 39 when longitude is invalid or out of China's 3-degree belt range.
+    public static func autoCGCS2000Zone3(forLongitude longitude: Double) -> CoordinateReferenceSystem {
+        guard longitude.isFinite, longitude >= 73.5, longitude <= 136.5 else {
+            return .cgcs2000GaussKruger3(zone: 39)
+        }
+        let zone = max(25, min(45, Int(((longitude + 1.5) / 3.0).rounded(.down))))
+        return .cgcs2000GaussKruger3(zone: zone)
+    }
 }
 
 public enum ReconstructionQuality: String, Codable, Sendable, CaseIterable, Identifiable {

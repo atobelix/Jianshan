@@ -4,6 +4,7 @@ import JianshanDomain
 /// Pure-Swift NMEA-0183 parser supporting XOR `*XX` checksum verification,
 /// `$GNGGA`/`$GPGGA` position & RTK fix quality, and `$GNGST`/`$GPGST` error statistics.
 public final class NMEA0183Parser: @unchecked Sendable {
+    private let lock = NSLock()
     private var latestHorizontalAccuracy: Double = 2.5
     private var latestVerticalAccuracy: Double = 4.0
 
@@ -39,6 +40,9 @@ public final class NMEA0183Parser: @unchecked Sendable {
         let payload = String(trimmed[trimmed.index(after: trimmed.startIndex)..<starIndex])
         let fields = payload.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
         guard let talkerAndType = fields.first else { return nil }
+
+        lock.lock()
+        defer { lock.unlock() }
 
         if talkerAndType.hasSuffix("GST") {
             parseGST(fields: fields)

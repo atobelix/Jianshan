@@ -56,6 +56,9 @@ public struct ControlPoint: Identifiable, Codable, Sendable, Equatable {
     public var geoidUndulation: Double?
     public var residualMeters: Double?
     public var isEnabled: Bool
+    /// True when `localPosition` is only a rough visual estimate (e.g., an AprilTag sighting without PnP)
+    /// and MUST NOT participate in 7-parameter geodetic fitting.
+    public var isEstimated: Bool
     public var source: GCPSource
 
     public init(
@@ -68,6 +71,7 @@ public struct ControlPoint: Identifiable, Codable, Sendable, Equatable {
         geoidUndulation: Double? = nil,
         residualMeters: Double? = nil,
         isEnabled: Bool = true,
+        isEstimated: Bool = false,
         source: GCPSource = .manual
     ) {
         self.id = id
@@ -78,8 +82,29 @@ public struct ControlPoint: Identifiable, Codable, Sendable, Equatable {
         self.projected = projected
         self.geoidUndulation = geoidUndulation
         self.residualMeters = residualMeters
-        self.isEnabled = isEnabled
+        self.isEnabled = isEstimated ? false : isEnabled
+        self.isEstimated = isEstimated
         self.source = source
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, tagID, localPosition, geodetic, projected, geoidUndulation, residualMeters, isEnabled, isEstimated, source
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(UUID.self, forKey: .id)
+        self.label = try c.decode(String.self, forKey: .label)
+        self.tagID = try c.decodeIfPresent(Int.self, forKey: .tagID)
+        self.localPosition = try c.decode([Double].self, forKey: .localPosition)
+        self.geodetic = try c.decodeIfPresent(GeodeticCoordinate.self, forKey: .geodetic)
+        self.projected = try c.decodeIfPresent(ProjectedCoordinate.self, forKey: .projected)
+        self.geoidUndulation = try c.decodeIfPresent(Double.self, forKey: .geoidUndulation)
+        self.residualMeters = try c.decodeIfPresent(Double.self, forKey: .residualMeters)
+        self.isEstimated = try c.decodeIfPresent(Bool.self, forKey: .isEstimated) ?? false
+        let rawEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        self.isEnabled = self.isEstimated ? false : rawEnabled
+        self.source = try c.decodeIfPresent(GCPSource.self, forKey: .source) ?? .manual
     }
 
     public var isOutlier: Bool {

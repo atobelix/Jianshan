@@ -11,11 +11,18 @@ import JianshanDomain
 /// `autoreleasepool` memory hygiene and robust 2-pass metric scale-shift alignment.
 public final class CoreMLDepthEstimator: @unchecked Sendable {
     public static let modelBaseName = "DepthAnythingV2SmallF16"
-    private var vnModel: VNCoreMLModel?
+    /// Immutable after init; `VNCoreMLModel` and `CIContext` are safe for concurrent inference requests.
+    private let vnModel: VNCoreMLModel?
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     public init() {
-        self.vnModel = Self.loadAvailableModel()
+        let loaded = Self.loadAvailableModel()
+        self.vnModel = loaded
+        if loaded != nil {
+            JianshanLog.reconstruction.info("Depth model: bundled (\(Self.modelBaseName, privacy: .public))")
+        } else {
+            JianshanLog.reconstruction.notice("Depth model: absent (falling back to cross-validated sparse cloud)")
+        }
     }
 
     public var isModelAvailable: Bool {

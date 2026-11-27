@@ -26,24 +26,34 @@ public final class SpatialTSDFVolume: @unchecked Sendable {
 
     public let voxelSize: Float
     public let truncationDistance: Float
+    public let maxVoxelCount: Int
+    private let lock = NSLock()
     private var voxels: [VoxelKey: VoxelData] = [:]
 
-    public init(voxelSize: Float = 0.035) {
+    public init(voxelSize: Float = 0.035, maxVoxelCount: Int = 2_000_000) {
         self.voxelSize = max(0.015, voxelSize)
         self.truncationDistance = self.voxelSize * 3.0
+        self.maxVoxelCount = max(1_000, maxVoxelCount)
     }
 
-    public var allocatedVoxelCount: Int { voxels.count }
+    public var allocatedVoxelCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return voxels.count
+    }
 
     /// Integrates a batch of metric 3D RGB surface points observed from `cameraPosition`.
     /// Updates TSDF near each surface point AND carves free-space voxels along the viewing ray
-    /// to eliminate early transient ghost points.
+    /// to eliminate early transient ghost points. Respects `maxVoxelCount` memory budget.
     public func integrate(
         points: [[Double]],
         colors: [[UInt8]],
         cameraPosition: SIMD3<Float>,
         frameWeight: Float = 1.0
     ) {
+        lock.lock()
+        defer { lock.unlock() }
+
         let hasColor = colors.count == points.count
         let invVoxel = 1.0 / voxelSize
         let trunc = truncationDistance
@@ -88,7 +98,7 @@ public final class SpatialTSDFVolume: @unchecked Sendable {
                         existing.colorWeight += colorW
                     }
                     voxels[key] = existing
-                } else {
+                } else if voxels.count < maxVoxelCount {
                     voxels[key] = VoxelData(
                         tsdf: normalizedTSDF,
                         weight: frameWeight,
@@ -128,9 +138,13 @@ public final class SpatialTSDFVolume: @unchecked Sendable {
 
     /// Extracts a true 3D manifold triangle mesh using 3D Surface Nets over all voxels
     /// meeting `minConfidenceWeight`, preserving full 3D overhangs, chairs, walls, and ground.
+    /// Evaluates cells in-place around negative surface voxels without pre-building an 8x candidate set.
     public func extractSurfaceNetsMesh(minConfidenceWeight: Float = 1.0) -> TerrainMesh {
-        // 1. Collect surface-crossing cells (cells whose 8 corners contain both tsdf < 0 and tsdf >= 0)
+        lock.lock()
+        defer { lock.unlock() }
+
         var cellToVertexIndex: [VoxelKey: Int] = [:]
+        var visitedCells: Set<VoxelKey> = []
         var vertices: [[Double]] = []
         var colors: [[UInt8]] = []
 
@@ -144,68 +158,65 @@ public final class SpatialTSDFVolume: @unchecked Sendable {
             (0, 4), (1, 5), (2, 6), (3, 7)
         ]
 
-        // Only cells adjacent to an allocated voxel can contain a zero-crossing
-        var candidateCells: Set<VoxelKey> = []
-        candidateCells.reserveCapacity(voxels.count)
-        for (k, v) in voxels where v.weight >= minConfidenceWeight && abs(v.tsdf) < 0.85 {
+        // Only cells adjacent to a negative-side surface voxel can contain a zero-crossing.
+        for (k, v) in voxels where v.weight >= minConfidenceWeight && v.tsdf < 0 && v.tsdf > -0.85 {
             for ox: Int32 in -1...0 {
                 for oy: Int32 in -1...0 {
                     for oz: Int32 in -1...0 {
-                        candidateCells.insert(VoxelKey(k.x + ox, k.y + oy, k.z + oz))
+                        let cell = VoxelKey(k.x + ox, k.y + oy, k.z + oz)
+                        guard visitedCells.insert(cell).inserted else { continue }
+
+                        var vals = [Float](repeating: 1.0, count: 8)
+                        var validCorners = 0
+                        var colSum = SIMD3<Float>(0, 0, 0)
+                        var colW: Float = 0.0
+
+                        for (ci, off) in cornerOffsets.enumerated() {
+                            let ck = VoxelKey(cell.x + off.0, cell.y + off.1, cell.z + off.2)
+                            if let d = voxels[ck], d.weight >= minConfidenceWeight {
+                                vals[ci] = d.tsdf
+                                validCorners += 1
+                                if d.colorWeight > 0 {
+                                    colSum += (d.colorSum / d.colorWeight) * d.weight
+                                    colW += d.weight
+                                }
+                            }
+                        }
+                        guard validCorners >= 4 else { continue }
+
+                        var crossingSum = SIMD3<Float>(0, 0, 0)
+                        var crossingCount = 0
+                        for (a, b) in cubeEdges {
+                            let va = vals[a], vb = vals[b]
+                            if (va < 0 && vb >= 0) || (vb < 0 && va >= 0) {
+                                let t = va / (va - vb)
+                                let oa = cornerOffsets[a]
+                                let ob = cornerOffsets[b]
+                                let px = Float(cell.x + oa.0) + t * Float(ob.0 - oa.0)
+                                let py = Float(cell.y + oa.1) + t * Float(ob.1 - oa.1)
+                                let pz = Float(cell.z + oa.2) + t * Float(ob.2 - oa.2)
+                                crossingSum += SIMD3<Float>(px, py, pz)
+                                crossingCount += 1
+                            }
+                        }
+
+                        guard crossingCount > 0 else { continue }
+                        let center = (crossingSum / Float(crossingCount)) * voxelSize
+                        cellToVertexIndex[cell] = vertices.count
+                        vertices.append([Double(center.x), Double(center.y), Double(center.z)])
+
+                        if colW > 0 {
+                            let avg = colSum / colW
+                            colors.append([
+                                UInt8(clamping: Int(avg.x.rounded())),
+                                UInt8(clamping: Int(avg.y.rounded())),
+                                UInt8(clamping: Int(avg.z.rounded()))
+                            ])
+                        } else {
+                            colors.append([150, 154, 150])
+                        }
                     }
                 }
-            }
-        }
-
-        for cell in candidateCells {
-            var vals = [Float](repeating: 1.0, count: 8)
-            var validCorners = 0
-            var colSum = SIMD3<Float>(0, 0, 0)
-            var colW: Float = 0.0
-
-            for (ci, off) in cornerOffsets.enumerated() {
-                let ck = VoxelKey(cell.x + off.0, cell.y + off.1, cell.z + off.2)
-                if let d = voxels[ck], d.weight >= minConfidenceWeight {
-                    vals[ci] = d.tsdf
-                    validCorners += 1
-                    if d.colorWeight > 0 {
-                        colSum += (d.colorSum / d.colorWeight) * d.weight
-                        colW += d.weight
-                    }
-                }
-            }
-            guard validCorners >= 4 else { continue }
-
-            var crossingSum = SIMD3<Float>(0, 0, 0)
-            var crossingCount = 0
-            for (a, b) in cubeEdges {
-                let va = vals[a], vb = vals[b]
-                if (va < 0 && vb >= 0) || (vb < 0 && va >= 0) {
-                    let t = va / (va - vb)
-                    let oa = cornerOffsets[a]
-                    let ob = cornerOffsets[b]
-                    let px = Float(cell.x + oa.0) + t * Float(ob.0 - oa.0)
-                    let py = Float(cell.y + oa.1) + t * Float(ob.1 - oa.1)
-                    let pz = Float(cell.z + oa.2) + t * Float(ob.2 - oa.2)
-                    crossingSum += SIMD3<Float>(px, py, pz)
-                    crossingCount += 1
-                }
-            }
-
-            guard crossingCount > 0 else { continue }
-            let center = (crossingSum / Float(crossingCount)) * voxelSize
-            cellToVertexIndex[cell] = vertices.count
-            vertices.append([Double(center.x), Double(center.y), Double(center.z)])
-
-            if colW > 0 {
-                let avg = colSum / colW
-                colors.append([
-                    UInt8(clamping: Int(avg.x.rounded())),
-                    UInt8(clamping: Int(avg.y.rounded())),
-                    UInt8(clamping: Int(avg.z.rounded()))
-                ])
-            } else {
-                colors.append([150, 154, 150])
             }
         }
 
@@ -213,52 +224,42 @@ public final class SpatialTSDFVolume: @unchecked Sendable {
         var triangles: [(Int, Int, Int)] = []
         triangles.reserveCapacity(vertices.count * 2)
 
+        func emitQuad(_ v0: Int, _ v1: Int, _ v2: Int, _ v3: Int, inwardPositive: Bool) {
+            if inwardPositive {
+                triangles.append((v0, v1, v2))
+                triangles.append((v0, v2, v3))
+            } else {
+                triangles.append((v0, v2, v1))
+                triangles.append((v0, v3, v2))
+            }
+        }
+
         for (cell, v0) in cellToVertexIndex {
             let d0 = voxels[cell]?.tsdf ?? 1.0
+            let isNeg = d0 < 0
 
-            // Edge along +X: shared by (x, y, z), (x, y-1, z), (x, y-1, z-1), (x, y, z-1)
             let dx = voxels[VoxelKey(cell.x + 1, cell.y, cell.z)]?.tsdf ?? 1.0
-            if (d0 < 0) != (dx < 0),
+            if isNeg != (dx < 0),
                let v1 = cellToVertexIndex[VoxelKey(cell.x, cell.y - 1, cell.z)],
                let v2 = cellToVertexIndex[VoxelKey(cell.x, cell.y - 1, cell.z - 1)],
                let v3 = cellToVertexIndex[VoxelKey(cell.x, cell.y, cell.z - 1)] {
-                if d0 < 0 {
-                    triangles.append((v0, v1, v2))
-                    triangles.append((v0, v2, v3))
-                } else {
-                    triangles.append((v0, v2, v1))
-                    triangles.append((v0, v3, v2))
-                }
+                emitQuad(v0, v1, v2, v3, inwardPositive: isNeg)
             }
 
-            // Edge along +Y: shared by (x, y, z), (x, y, z-1), (x-1, y, z-1), (x-1, y, z)
             let dy = voxels[VoxelKey(cell.x, cell.y + 1, cell.z)]?.tsdf ?? 1.0
-            if (d0 < 0) != (dy < 0),
+            if isNeg != (dy < 0),
                let v1 = cellToVertexIndex[VoxelKey(cell.x, cell.y, cell.z - 1)],
                let v2 = cellToVertexIndex[VoxelKey(cell.x - 1, cell.y, cell.z - 1)],
                let v3 = cellToVertexIndex[VoxelKey(cell.x - 1, cell.y, cell.z)] {
-                if d0 < 0 {
-                    triangles.append((v0, v1, v2))
-                    triangles.append((v0, v2, v3))
-                } else {
-                    triangles.append((v0, v2, v1))
-                    triangles.append((v0, v3, v2))
-                }
+                emitQuad(v0, v1, v2, v3, inwardPositive: isNeg)
             }
 
-            // Edge along +Z: shared by (x, y, z), (x-1, y, z), (x-1, y-1, z), (x, y-1, z)
             let dz = voxels[VoxelKey(cell.x, cell.y, cell.z + 1)]?.tsdf ?? 1.0
-            if (d0 < 0) != (dz < 0),
+            if isNeg != (dz < 0),
                let v1 = cellToVertexIndex[VoxelKey(cell.x - 1, cell.y, cell.z)],
                let v2 = cellToVertexIndex[VoxelKey(cell.x - 1, cell.y - 1, cell.z)],
                let v3 = cellToVertexIndex[VoxelKey(cell.x, cell.y - 1, cell.z)] {
-                if d0 < 0 {
-                    triangles.append((v0, v1, v2))
-                    triangles.append((v0, v2, v3))
-                } else {
-                    triangles.append((v0, v2, v1))
-                    triangles.append((v0, v3, v2))
-                }
+                emitQuad(v0, v1, v2, v3, inwardPositive: isNeg)
             }
         }
 
@@ -267,6 +268,8 @@ public final class SpatialTSDFVolume: @unchecked Sendable {
 
     /// Fast high-confidence colored point-cloud snapshot for live frame-by-frame reconstruction preview.
     public func extractColoredPreviewCloud(minConfidenceWeight: Float = 1.0, maxPoints: Int = 8000) -> TerrainMesh {
+        lock.lock()
+        defer { lock.unlock() }
         var verts: [[Double]] = []
         var cols: [[UInt8]] = []
         let candidates = voxels.filter { $0.value.weight >= minConfidenceWeight && abs($0.value.tsdf) <= 0.45 }

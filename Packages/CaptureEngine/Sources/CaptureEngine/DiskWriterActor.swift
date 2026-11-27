@@ -8,7 +8,7 @@ import JianshanDomain
 /// and cross-validated RGB sparse point cloud (`preview_cloud.ply`).
 public actor DiskWriterActor {
     private let projectStore: any ProjectStore
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
     private var nextIndex: Int = 1
 
     public init(projectStore: any ProjectStore, startingIndex: Int = 1) {
@@ -16,8 +16,50 @@ public actor DiskWriterActor {
         self.nextIndex = max(1, startingIndex)
     }
 
-    public func writeKeyframe(
+    /// Synchronously compresses a `CVPixelBuffer` to HEIC/JPEG `Data` (and optional thumbnail JPEG)
+    /// so the caller can release the ARKit `CVPixelBuffer` immediately before asynchronous disk I/O.
+    public static func encodeFrameData(
         pixelBuffer: CVPixelBuffer,
+        needsThumbnail: Bool
+    ) throws -> (imageData: Data, thumbnailData: Data?) {
+        try autoreleasepool {
+            let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let imageData: Data
+            if let heicData = sharedCIContext.heifRepresentation(
+                of: ciImage,
+                format: .RGBA8,
+                colorSpace: colorSpace,
+                options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.90]
+            ) {
+                imageData = heicData
+            } else if let jpegData = sharedCIContext.jpegRepresentation(
+                of: ciImage,
+                colorSpace: colorSpace,
+                options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.92]
+            ) {
+                imageData = jpegData
+            } else {
+                throw NSError(domain: "Jianshan.Capture", code: 500, userInfo: [NSLocalizedDescriptionKey: "图像帧编码失败"])
+            }
+
+            var thumbData: Data?
+            if needsThumbnail {
+                let scale = min(1.0, 480.0 / max(ciImage.extent.width, 1.0))
+                let resized = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                thumbData = sharedCIContext.jpegRepresentation(
+                    of: resized,
+                    colorSpace: colorSpace,
+                    options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.78]
+                )
+            }
+            return (imageData, thumbData)
+        }
+    }
+
+    public func writeEncodedKeyframe(
+        imageData: Data,
+        thumbnailData: Data?,
         cameraTransform: [Float],
         intrinsics: [Float],
         gravityVector: [Float],
@@ -31,8 +73,6 @@ public actor DiskWriterActor {
         nextIndex += 1
 
         let filename = String(format: "%04d.heic", index)
-        let imageData = try encodeHEICOrJPEG(pixelBuffer: pixelBuffer)
-
         let meta = KeyframeMeta(
             index: index,
             timestamp: Date(),
@@ -48,14 +88,17 @@ public actor DiskWriterActor {
 
         var updatedProject = try await projectStore.appendKeyframe(meta, imageData: imageData, to: project)
 
-        if updatedProject.thumbnailRelativePath == nil,
-           let thumbData = encodeThumbnailJPEG(pixelBuffer: pixelBuffer) {
+        if updatedProject.thumbnailRelativePath == nil, let thumbData = thumbnailData {
             let bundleURL = await projectStore.projectBundleURL(for: updatedProject)
             let thumbRel = "thumbnail.jpg"
             let thumbURL = bundleURL.appendingPathComponent(thumbRel)
-            try? thumbData.write(to: thumbURL, options: .atomic)
-            updatedProject.thumbnailRelativePath = thumbRel
-            try? await projectStore.saveProject(updatedProject)
+            do {
+                try thumbData.write(to: thumbURL, options: .atomic)
+                updatedProject.thumbnailRelativePath = thumbRel
+                try await projectStore.saveProject(updatedProject)
+            } catch {
+                JianshanLog.storage.error("Failed to write project thumbnail: \(error.localizedDescription, privacy: .public)")
+            }
         }
 
         return (updatedProject, meta)
@@ -101,38 +144,5 @@ public actor DiskWriterActor {
         updated.updatedAt = Date()
         try await projectStore.saveProject(updated)
         return updated
-    }
-
-    private func encodeHEICOrJPEG(pixelBuffer: CVPixelBuffer) throws -> Data {
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-
-        if let heicData = ciContext.heifRepresentation(
-            of: ciImage,
-            format: .RGBA8,
-            colorSpace: colorSpace,
-            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.90]
-        ) {
-            return heicData
-        }
-        if let jpegData = ciContext.jpegRepresentation(
-            of: ciImage,
-            colorSpace: colorSpace,
-            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.92]
-        ) {
-            return jpegData
-        }
-        throw NSError(domain: "Jianshan.Capture", code: 500, userInfo: [NSLocalizedDescriptionKey: "图像帧编码失败"])
-    }
-
-    private func encodeThumbnailJPEG(pixelBuffer: CVPixelBuffer) -> Data? {
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let scale = min(1.0, 480.0 / max(ciImage.extent.width, 1.0))
-        let resized = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        return ciContext.jpegRepresentation(
-            of: resized,
-            colorSpace: CGColorSpaceCreateDeviceRGB(),
-            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.78]
-        )
     }
 }

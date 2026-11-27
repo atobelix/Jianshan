@@ -31,7 +31,7 @@ public struct RTKSettingsSheet: View {
                 Section("外置 RTK / GNSS 接收机（方案 B）") {
                     Picker("定位输入源", selection: $config.gnssSourceKind) {
                         ForEach(GNSSSourceKind.allCases) { kind in
-                            Text(kind.rawValue).tag(kind)
+                            Text(kind.displayName).tag(kind)
                         }
                     }
                     if config.gnssSourceKind == .tcpRTK {

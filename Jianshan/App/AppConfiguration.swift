@@ -3,15 +3,39 @@ import Observation
 import JianshanDomain
 
 public enum GNSSSourceKind: String, CaseIterable, Identifiable, Codable, Sendable {
-    case manual = "手动录入"
-    case mockNMEA = "本地 NMEA 模拟"
-    case bleRTK = "蓝牙 BLE RTK (方案 B)"
-    case tcpRTK = "TCP Socket RTK (方案 B)"
+    case manual = "manual"
+    case mockNMEA = "mock_nmea"
+    case bleRTK = "ble_rtk"
+    case tcpRTK = "tcp_rtk"
 
     public var id: String { rawValue }
 
+    public var displayName: String {
+        switch self {
+        case .manual: return "手动录入"
+        case .mockNMEA: return "本地 NMEA 模拟"
+        case .bleRTK: return "蓝牙 BLE RTK (方案 B)"
+        case .tcpRTK: return "TCP Socket RTK (方案 B)"
+        }
+    }
+
     public var isExternalLiveRTK: Bool {
         self == .bleRTK || self == .tcpRTK
+    }
+
+    /// Supports both stable English keys and legacy Chinese raw values for seamless migration.
+    public init?(persistedRaw: String) {
+        if let direct = GNSSSourceKind(rawValue: persistedRaw) {
+            self = direct
+            return
+        }
+        switch persistedRaw {
+        case "手动录入": self = .manual
+        case "本地 NMEA 模拟": self = .mockNMEA
+        case "蓝牙 BLE RTK (方案 B)": self = .bleRTK
+        case "TCP Socket RTK (方案 B)": self = .tcpRTK
+        default: return nil
+        }
     }
 }
 
@@ -32,9 +56,13 @@ public final class AppConfiguration {
     public init() {
         let defaults = UserDefaults.standard
         if let raw = defaults.string(forKey: "js.gnssSourceKind"),
-           let kind = GNSSSourceKind(rawValue: raw) {
+           let kind = GNSSSourceKind(persistedRaw: raw) {
             self.gnssSourceKind = kind
             self.showRTKStatusCapsule = kind.isExternalLiveRTK
+        }
+        if defaults.object(forKey: "js.lastLongitude") != nil {
+            let lon = defaults.double(forKey: "js.lastLongitude")
+            self.defaultCRS = CoordinateReferenceSystem.autoCGCS2000Zone3(forLongitude: lon)
         }
         if let host = defaults.string(forKey: "js.tcpHost"), !host.isEmpty {
             self.tcpHost = host
@@ -45,6 +73,12 @@ public final class AppConfiguration {
         }
         self.enableCloudCOLMAP = defaults.bool(forKey: "js.enableCloudCOLMAP")
         self.cloudCOLMAPEndpoint = defaults.string(forKey: "js.cloudCOLMAPEndpoint") ?? ""
+    }
+
+    public func updateDefaultCRS(forLongitude longitude: Double) {
+        guard longitude.isFinite else { return }
+        defaultCRS = CoordinateReferenceSystem.autoCGCS2000Zone3(forLongitude: longitude)
+        UserDefaults.standard.set(longitude, forKey: "js.lastLongitude")
     }
 
     public func persist() {

@@ -68,9 +68,11 @@ jobs:
       - name: Show bundle identity
         run: |
           APP="$RUNNER_TEMP/Jianshan.xcarchive/Products/Applications/Jianshan.app"
-          echo "CFBundleIdentifier: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
-          echo "MinimumOSVersion:   $(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")"
-          echo "architectures:      $(lipo -archs "$APP/Jianshan")"
+          echo "CFBundleIdentifier:         $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+          echo "CFBundleShortVersionString: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
+          echo "MinimumOSVersion:           $(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")"
+          echo "architectures:              $(lipo -archs "$APP/Jianshan")"
+          if [[ -d "$APP/DepthAnythingV2SmallF16.mlmodelc" ]]; then echo "Depth model: bundled"; else echo "Depth model: absent"; fi
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4

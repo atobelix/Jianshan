@@ -57,34 +57,36 @@ public final class ModelStudioViewModel {
     public func loadInitialState() async {
         do {
             calibration = try await container.projectStore.loadCalibration(for: project)
-            if let transform = calibration.transform {
-                sceneController.setCalibrationTransform(transform)
-            }
+            if let transform = calibration.transform { sceneController.setCalibrationTransform(transform) }
             await loadBestAvailableModel()
             sceneController.setRenderMode(renderMode)
             sceneController.renderControlPointPins(calibration.controlPoints)
-            if container.configuration.gnssSourceKind != .manual {
-                startGNSSListener()
-            }
+            if container.configuration.gnssSourceKind != .manual { startGNSSListener() }
         } catch {
+            JianshanLog.ui.error("Failed to load initial studio state: \(error.localizedDescription, privacy: .public)")
             errorMessage = error.localizedDescription
         }
     }
 
     public func stopListeners() {
+        reconTask?.cancel()
         gnssTask?.cancel()
-        if let src = activeGNSSSource {
-            Task { await src.disconnect() }
-        }
+        if let src = activeGNSSSource { Task { await src.disconnect() } }
     }
 
     private func startGNSSListener() {
         let src = container.makeGNSSSource()
         self.activeGNSSSource = src
         gnssTask = Task {
-            try? await src.connect()
+            do {
+                try await src.connect()
+            } catch {
+                JianshanLog.rtk.error("GNSS connect failed: \(error.localizedDescription, privacy: .public)")
+                return
+            }
             for await coord in src.coordinateStream {
                 self.latestGNSS = coord
+                container.configuration.updateDefaultCRS(forLongitude: coord.longitude)
             }
         }
     }
@@ -335,7 +337,8 @@ public final class ModelStudioViewModel {
                 guard let mesh = try await loadBestMeshForExport() else {
                     throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到可导出的点云或模型文件。"])
                 }
-                exportedFileURL = try container.exporters.exportLAS12(points: mesh.vertices, to: outURL)
+                let res = try container.exporters.exportLAS12(points: mesh.vertices, colors: mesh.vertexColors, to: outURL)
+                exportedFileURL = res.url
             case .dxf:
                 guard let mesh = try await loadBestMeshForExport() else {
                     throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到可提取等高线的三维网格。"])
@@ -369,6 +372,7 @@ public final class ModelStudioViewModel {
             }
             statusMessage = "已导出：\(filename)"
         } catch {
+            JianshanLog.storage.error("Export failed (\(format.rawValue, privacy: .public)): \(error.localizedDescription, privacy: .public)")
             errorMessage = error.localizedDescription
         }
     }
@@ -376,8 +380,7 @@ public final class ModelStudioViewModel {
     private func loadCurrentRawMesh() async throws -> TerrainMesh? {
         if let loaded = sceneController.loadedMesh { return loaded }
         let bundle = await container.projectStore.projectBundleURL(for: project)
-        let candidates = [project.rawModelRelativePath, project.previewCloudRelativePath].compactMap { $0 }
-        for rel in candidates {
+        for rel in [project.rawModelRelativePath, project.previewCloudRelativePath].compactMap({ $0 }) {
             let url = bundle.appendingPathComponent(rel)
             if url.pathExtension.lowercased() == "ply" { return try container.meshIO.readPLY(from: url) }
             if url.pathExtension.lowercased() == "obj" { return try container.meshIO.readOBJ(from: url) }
@@ -389,9 +392,7 @@ public final class ModelStudioViewModel {
         let bundle = await container.projectStore.projectBundleURL(for: project)
         if let calRel = project.calibratedModelRelativePath {
             let url = bundle.appendingPathComponent(calRel)
-            if FileManager.default.fileExists(atPath: url.path) {
-                return try container.meshIO.readPLY(from: url)
-            }
+            if FileManager.default.fileExists(atPath: url.path) { return try container.meshIO.readPLY(from: url) }
         }
         return try await loadCurrentRawMesh()
     }

@@ -193,7 +193,9 @@ public final class GeodesyEngineService: GeodesySolver, Sendable {
     }
 
     public func solveUmeyama(controlPoints: [ControlPoint]) throws -> Transform7P {
-        let valid = controlPoints.filter { $0.isEnabled && $0.projected != nil && $0.localPosition.count == 3 }
+        let valid = controlPoints.filter {
+            $0.isEnabled && !$0.isEstimated && $0.projected != nil && $0.localPosition.count == 3
+        }
         guard valid.count >= 3 else {
             throw GeodesyError.insufficientControlPoints(minimum: 3)
         }
