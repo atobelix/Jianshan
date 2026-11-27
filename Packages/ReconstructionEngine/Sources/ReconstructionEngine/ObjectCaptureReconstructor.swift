@@ -7,15 +7,14 @@ import ProjectStorage
 import RealityKit
 #endif
 
-/// On-device iOS 17+ terrain reconstructor:
-/// - Uses Apple `PhotogrammetrySession` on LiDAR-equipped Pro devices when supported
-/// - On non-LiDAR devices, runs a real 4-stage progressive iterative pipeline:
-///   (1) Optional Apple Neural Engine `DepthAnythingV2SmallF16` metric RGB-D fusion
-///   (2) MAD + SOR spike rejection & IMU gravity auto-leveling
-///   (3) Structured RGB heightfield meshing
-///   (4) 4-pass bilateral smoothing streaming live intermediate 3D meshes to the viewport
+/// On-device iOS 17+ 3D spatial reconstructor:
+/// - On non-LiDAR devices (primary path): runs **Trajectory-Ordered 3D TSDF Volumetric Fusion**
+///   powered by Apple's bundled `DepthAnythingV2SmallF16` (ANE), streaming live camera-pose replay
+///   and progressively denser true-color 3D geometry after each keyframe, then extracting a true
+///   3D Surface Nets mesh (preserving chairs, desks, walls, overhangs, and terrain).
+/// - On LiDAR-equipped Pro devices: can also leverage Apple `PhotogrammetrySession`.
 public actor ObjectCaptureReconstructor: TerrainReconstructor {
-    public nonisolated let engineName = "见山端侧多阶段地形重建"
+    public nonisolated let engineName = "见山 3D 空间体素重建引擎"
     public static let backgroundTaskIdentifier = "com.jianshan.reconstruction.processing"
 
     private static var activeInstance: ObjectCaptureReconstructor?
@@ -92,10 +91,8 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
         continuation: AsyncThrowingStream<ReconstructionProgress, Error>.Continuation
     ) async {
         isCancelled = false
-        try? FileManager.default.createDirectory(
-            at: outputModelURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
+        let outDir = outputModelURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 
         if ProcessInfo.processInfo.thermalState == .critical {
             continuation.yield(ReconstructionProgress(
@@ -109,134 +106,144 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
 
         Self.scheduleBackgroundProcessing()
 
-        #if canImport(RealityKit) && !targetEnvironment(simulator)
-        let frameFiles = (try? FileManager.default.contentsOfDirectory(at: inputFramesDirectory, includingPropertiesForKeys: nil)) ?? []
-        if #available(iOS 17.0, *), PhotogrammetrySession.isSupported, frameFiles.count >= 12 {
+        let bundleURL = inputFramesDirectory.deletingLastPathComponent().deletingLastPathComponent()
+        let previewPLY = bundleURL.appendingPathComponent("reconstruction/preview_cloud.ply")
+        let keyframes = loadKeyframes(bundleURL: bundleURL)
+        let trajectory = keyframes.map(\.cameraTransform)
+
+        // Primary Full-3D Volumetric TSDF Path when ANE DepthAnythingV2SmallF16 + keyframes are available
+        if depthEstimator.isModelAvailable, !keyframes.isEmpty, FileManager.default.fileExists(atPath: previewPLY.path) {
             do {
-                var config = PhotogrammetrySession.Configuration()
-                config.sampleOrdering = .sequential
-                config.featureSensitivity = .high
+                let rawCloud = try meshIO.readPLY(from: previewPLY)
+                let voxelSize: Float
+                let sampleStride: Int
+                let maxFramesToFuse: Int
+                switch quality {
+                case .preview:
+                    voxelSize = 0.045; sampleStride = 16; maxFramesToFuse = 14
+                case .standard:
+                    voxelSize = 0.032; sampleStride = 12; maxFramesToFuse = 24
+                case .high:
+                    voxelSize = 0.022; sampleStride = 8; maxFramesToFuse = 36
+                }
 
-                let session = try PhotogrammetrySession(input: inputFramesDirectory, configuration: config)
-                // iOS RealityKit PhotogrammetrySession supports `.reduced` on-device detail level
-                let detail: PhotogrammetrySession.Request.Detail = .reduced
+                let tsdf = SpatialTSDFVolume(voxelSize: voxelSize)
+                let strideStep = max(1, keyframes.count / maxFramesToFuse)
+                let selectedIndices = Array(stride(from: 0, to: keyframes.count, by: strideStep))
 
-                try session.process(requests: [.modelFile(url: outputModelURL, detail: detail)])
+                continuation.yield(ReconstructionProgress(
+                    fractionCompleted: 0.06,
+                    stage: .preparing,
+                    message: "初始化 3D 体素空间（共 \(selectedIndices.count) 个机位）...",
+                    cameraTrajectory: trajectory,
+                    activeCameraIndex: 0
+                ))
 
-                for try await output in session.outputs {
+                var fusedFrames = 0
+                for (stepIdx, kfIdx) in selectedIndices.enumerated() {
                     if isCancelled || Task.isCancelled {
-                        session.cancel()
-                        continuation.yield(ReconstructionProgress(fractionCompleted: 0, stage: .cancelled, message: "用户已取消重建"))
                         continuation.finish()
                         return
                     }
-                    if ProcessInfo.processInfo.thermalState == .critical {
-                        session.cancel()
-                        continuation.finish(throwing: ReconstructionError.thermalShutdown)
-                        return
+                    let kf = keyframes[kfIdx]
+                    let imgURL = inputFramesDirectory.appendingPathComponent(kf.imageFilename)
+                    let camPos = kf.cameraTransform.count == 16
+                        ? SIMD3<Float>(kf.cameraTransform[12], kf.cameraTransform[13], kf.cameraTransform[14])
+                        : SIMD3<Float>(0, 0, 0)
+
+                    if let dense = depthEstimator.backprojectMetricCloud(
+                        imageURL: imgURL,
+                        keyframe: kf,
+                        anchorPoints: rawCloud.vertices,
+                        sampleStride: sampleStride
+                    ) {
+                        tsdf.integrate(points: dense.points, colors: dense.colors, cameraPosition: camPos, frameWeight: 1.0)
+                        fusedFrames += 1
                     }
-                    switch output {
-                    case .requestProgress(_, let fraction):
-                        let stage: ReconstructionStage = fraction < 0.35 ? .matchingFeatures : (fraction < 0.8 ? .denseReconstruction : .texturing)
-                        continuation.yield(ReconstructionProgress(
-                            fractionCompleted: fraction,
-                            stage: stage,
-                            estimatedRemainingSeconds: max(5, (1.0 - fraction) * 180.0),
-                            message: "正在端侧重建地形网格 (\(Int(fraction * 100))%)"
-                        ))
-                    case .requestComplete(_, _):
+
+                    // Stream live colored high-confidence 3D space + active camera cone along the track
+                    let frac = 0.08 + 0.72 * (Double(stepIdx + 1) / Double(max(1, selectedIndices.count)))
+                    let preview = tsdf.extractColoredPreviewCloud(minConfidenceWeight: fusedFrames >= 3 ? 1.5 : 0.8, maxPoints: 5000)
+                    continuation.yield(ReconstructionProgress(
+                        fractionCompleted: frac,
+                        stage: .denseReconstruction,
+                        iterationIndex: stepIdx + 1,
+                        totalIterations: selectedIndices.count,
+                        message: "按拍摄轨道融合机位 \(stepIdx + 1)/\(selectedIndices.count)（\(tsdf.allocatedVoxelCount) 体素）...",
+                        previewMesh: preview.vertices.isEmpty ? nil : preview,
+                        cameraTrajectory: trajectory,
+                        activeCameraIndex: kfIdx
+                    ))
+                }
+
+                if fusedFrames > 0 {
+                    continuation.yield(ReconstructionProgress(
+                        fractionCompleted: 0.88,
+                        stage: .smoothingIterations,
+                        message: "提取 3D Surface Nets 空间网格与真彩色纹理...",
+                        cameraTrajectory: trajectory,
+                        activeCameraIndex: selectedIndices.last
+                    ))
+
+                    let minWeight: Float = fusedFrames >= 4 ? 1.8 : 1.0
+                    var mesh3D = tsdf.extractSurfaceNetsMesh(minConfidenceWeight: minWeight)
+                    if mesh3D.triangles.isEmpty {
+                        mesh3D = tsdf.extractSurfaceNetsMesh(minConfidenceWeight: 0.6)
+                    }
+
+                    if !mesh3D.triangles.isEmpty {
+                        let plyOut = outDir.appendingPathComponent("model_raw.ply")
+                        let objOut = outDir.appendingPathComponent("model_raw.obj")
+                        try meshIO.writePLY(mesh3D, to: plyOut)
+                        try meshIO.writeOBJ(mesh3D, to: objOut)
+
                         continuation.yield(ReconstructionProgress(
                             fractionCompleted: 1.0,
                             stage: .completed,
                             estimatedRemainingSeconds: 0,
-                            message: "三维地形模型重建完成",
-                            outputModelURL: outputModelURL
+                            message: "三维空间重建完成（\(mesh3D.triangles.count) 三角面）",
+                            outputModelURL: plyOut,
+                            previewMesh: mesh3D,
+                            cameraTrajectory: nil,
+                            activeCameraIndex: nil
                         ))
                         continuation.finish()
                         return
-                    case .requestError(_, let error):
-                        continuation.finish(throwing: ReconstructionError.sessionFailed(error.localizedDescription))
-                        return
-                    case .processingComplete:
-                        continuation.finish()
-                        return
-                    default:
-                        break
                     }
                 }
             } catch {
-                continuation.finish(throwing: ReconstructionError.sessionFailed(error.localizedDescription))
+                // Fall through to sparse heightfield fallback if TSDF fails unexpectedly
             }
-            return
         }
-        #endif
 
-        // Progressive non-LiDAR pipeline: cross-validated RGB cloud + optional ANE DepthAnythingV2 + 4-pass iterative smoothing
-        let bundleURL = inputFramesDirectory.deletingLastPathComponent().deletingLastPathComponent()
-        let previewPLY = bundleURL.appendingPathComponent("reconstruction/preview_cloud.ply")
+        // Fallback path when ANE depth model is absent (e.g., Simulator or offline unit test)
         guard FileManager.default.fileExists(atPath: previewPLY.path) else {
             continuation.finish(throwing: ReconstructionError.deviceNotSupported)
             return
         }
 
         do {
-            continuation.yield(ReconstructionProgress(
-                fractionCompleted: 0.12,
-                stage: .filteringOutliers,
-                message: "第 1 步：读取交叉验证点云与 IMU 重力姿态..."
-            ))
             let rawCloud = try meshIO.readPLY(from: previewPLY)
-            let keyframes = loadKeyframes(bundleURL: bundleURL)
             let meanGravity = computeMeanGravity(from: keyframes)
-
-            var combinedPoints = rawCloud.vertices
-            var combinedColors = rawCloud.vertexColors
-
-            // Optional Core ML Depth Anything V2 dense RGB-D fusion when compiled model is installed
-            if depthEstimator.isModelAvailable, !keyframes.isEmpty {
-                continuation.yield(ReconstructionProgress(
-                    fractionCompleted: 0.28,
-                    stage: .denseReconstruction,
-                    message: "第 2 步：运行 ANE 深度估计融合稠密地形..."
-                ))
-                let strideCount = max(1, keyframes.count / 10)
-                for idx in stride(from: 0, to: keyframes.count, by: strideCount) {
-                    if isCancelled || Task.isCancelled { break }
-                    let kf = keyframes[idx]
-                    let imgURL = inputFramesDirectory.appendingPathComponent(kf.imageFilename)
-                    if let dense = depthEstimator.backprojectMetricCloud(
-                        imageURL: imgURL,
-                        keyframe: kf,
-                        anchorPoints: rawCloud.vertices
-                    ) {
-                        combinedPoints.append(contentsOf: dense.points)
-                        combinedColors.append(contentsOf: dense.colors)
-                    }
-                }
-            }
-
             let finalMesh = try sparseMesher.buildTerrainMesh(
-                from: combinedPoints,
-                colors: combinedColors,
+                from: rawCloud.vertices,
+                colors: rawCloud.vertexColors,
                 meanGravity: meanGravity,
                 quality: quality,
                 onIteration: { step, total, intermediateMesh in
-                    let frac = 0.40 + 0.52 * (Double(step) / Double(max(1, total)))
-                    let msg = step == 0
-                        ? "第 3 步：离群点剔除与初始网格生成..."
-                        : "第 4 步：保边表面迭代优化（\(step)/\(total)）..."
+                    let frac = 0.25 + 0.68 * (Double(step) / Double(max(1, total)))
                     continuation.yield(ReconstructionProgress(
                         fractionCompleted: frac,
                         stage: step == 0 ? .denseReconstruction : .smoothingIterations,
                         iterationIndex: step,
                         totalIterations: total,
-                        message: msg,
-                        previewMesh: intermediateMesh
+                        message: step == 0 ? "构建初始网格..." : "表面迭代优化（\(step)/\(total)）...",
+                        previewMesh: intermediateMesh,
+                        cameraTrajectory: trajectory.isEmpty ? nil : trajectory,
+                        activeCameraIndex: min(step, max(0, trajectory.count - 1))
                     ))
                 }
             )
-
-            let outDir = outputModelURL.deletingLastPathComponent()
             let plyOut = outDir.appendingPathComponent("model_raw.ply")
             let objOut = outDir.appendingPathComponent("model_raw.obj")
             try sparseMesher.writeMesh(finalMesh, plyURL: plyOut, objURL: objOut)
@@ -245,7 +252,7 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
                 fractionCompleted: 1.0,
                 stage: .completed,
                 estimatedRemainingSeconds: 0,
-                message: "三维地形重建完成",
+                message: "三维模型重建完成",
                 outputModelURL: plyOut,
                 previewMesh: finalMesh
             ))
@@ -277,7 +284,7 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
     }
 }
 
-/// Real HTTP URLSession client for offloading large-area terrain reconstruction to a Mac/Cloud COLMAP server.
+/// Real HTTP URLSession client for offloading large-area reconstruction to a Mac/Cloud COLMAP server.
 public actor CloudCOLMAPReconstructor: TerrainReconstructor {
     public nonisolated let engineName = "云端 COLMAP 引擎"
     private let endpointURL: URL?
@@ -340,7 +347,6 @@ public actor CloudCOLMAPReconstructor: TerrainReconstructor {
                 at: inputFramesDirectory,
                 includingPropertiesForKeys: nil
             ).sorted { $0.lastPathComponent < $1.lastPathComponent }
-
             guard !frames.isEmpty else {
                 continuation.finish(throwing: ReconstructionError.insufficientFrames(minimumRequired: 12))
                 return

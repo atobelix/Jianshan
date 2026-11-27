@@ -22,6 +22,9 @@ public struct ReconstructionProgress: Sendable, Equatable {
     public let outputModelURL: URL?
     /// Intermediate 3D mesh emitted during iterative refinement for live 3D viewport visualization.
     public let previewMesh: TerrainMesh?
+    /// Camera trajectory poses (4x4 column-major 16 floats each) and active pose index for replay animation.
+    public let cameraTrajectory: [[Float]]?
+    public let activeCameraIndex: Int?
 
     public init(
         fractionCompleted: Double,
@@ -31,7 +34,9 @@ public struct ReconstructionProgress: Sendable, Equatable {
         estimatedRemainingSeconds: TimeInterval? = nil,
         message: String,
         outputModelURL: URL? = nil,
-        previewMesh: TerrainMesh? = nil
+        previewMesh: TerrainMesh? = nil,
+        cameraTrajectory: [[Float]]? = nil,
+        activeCameraIndex: Int? = nil
     ) {
         self.fractionCompleted = fractionCompleted
         self.stage = stage
@@ -41,6 +46,8 @@ public struct ReconstructionProgress: Sendable, Equatable {
         self.message = message
         self.outputModelURL = outputModelURL
         self.previewMesh = previewMesh
+        self.cameraTrajectory = cameraTrajectory
+        self.activeCameraIndex = activeCameraIndex
     }
 }
 

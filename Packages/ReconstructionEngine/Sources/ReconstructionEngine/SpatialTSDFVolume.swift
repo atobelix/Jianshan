@@ -1,0 +1,289 @@
+import Foundation
+import simd
+import JianshanDomain
+
+/// True 3D Sparse Hash Truncated Signed Distance Field (TSDF) volume with:
+/// - Multi-view weighted fusion (supports vertical walls, chairs, desks, overhangs, and terrain)
+/// - Free-space ray carving (decays false single-frame ghost points when later camera rays pass through)
+/// - Exact 3D Surface Nets manifold triangle mesh extraction with fused RGB vertex colors
+public final class SpatialTSDFVolume: @unchecked Sendable {
+    public struct VoxelKey: Hashable, Sendable {
+        public let x: Int32
+        public let y: Int32
+        public let z: Int32
+
+        public init(_ x: Int32, _ y: Int32, _ z: Int32) {
+            self.x = x; self.y = y; self.z = z
+        }
+    }
+
+    private struct VoxelData {
+        var tsdf: Float      // Signed distance in [-1, +1] (positive = free space, negative = behind surface)
+        var weight: Float    // Accumulated multi-view confidence weight
+        var colorSum: SIMD3<Float>
+        var colorWeight: Float
+    }
+
+    public let voxelSize: Float
+    public let truncationDistance: Float
+    private var voxels: [VoxelKey: VoxelData] = [:]
+
+    public init(voxelSize: Float = 0.035) {
+        self.voxelSize = max(0.015, voxelSize)
+        self.truncationDistance = self.voxelSize * 3.0
+    }
+
+    public var allocatedVoxelCount: Int { voxels.count }
+
+    /// Integrates a batch of metric 3D RGB surface points observed from `cameraPosition`.
+    /// Updates TSDF near each surface point AND carves free-space voxels along the viewing ray
+    /// to eliminate early transient ghost points.
+    public func integrate(
+        points: [[Double]],
+        colors: [[UInt8]],
+        cameraPosition: SIMD3<Float>,
+        frameWeight: Float = 1.0
+    ) {
+        let hasColor = colors.count == points.count
+        let invVoxel = 1.0 / voxelSize
+        let trunc = truncationDistance
+
+        for i in points.indices where points[i].count == 3 {
+            let surf = SIMD3<Float>(Float(points[i][0]), Float(points[i][1]), Float(points[i][2]))
+            let ray = surf - cameraPosition
+            let rayLen = simd_length(ray)
+            guard rayLen > 0.15 && rayLen < 9.0 else { continue }
+            let dir = ray / rayLen
+
+            let rgb: SIMD3<Float>
+            if hasColor {
+                rgb = SIMD3<Float>(Float(colors[i][0]), Float(colors[i][1]), Float(colors[i][2]))
+            } else {
+                rgb = SIMD3<Float>(150, 154, 150)
+            }
+
+            // 1. Update TSDF band around the observed surface [-trunc, +trunc]
+            let steps = [-2, -1, 0, 1, 2]
+            for s in steps {
+                let offset = Float(s) * voxelSize * 0.85
+                let samplePos = surf + dir * offset
+                // Signed distance: positive in front of surface (offset < 0), negative behind (offset > 0)
+                let sdf = -offset
+                let normalizedTSDF = simd_clamp(sdf / trunc, -1.0, 1.0)
+                let key = VoxelKey(
+                    Int32(floor(samplePos.x * invVoxel)),
+                    Int32(floor(samplePos.y * invVoxel)),
+                    Int32(floor(samplePos.z * invVoxel))
+                )
+
+                // Weight color strongest right on the surface
+                let colorW = s == 0 ? frameWeight : (abs(s) == 1 ? frameWeight * 0.45 : 0.0)
+                if var existing = voxels[key] {
+                    // Multi-view consistency: agreeing observations reinforce weight; conflicting ones blend smoothly
+                    let newWeight = min(existing.weight + frameWeight, 50.0)
+                    existing.tsdf = (existing.tsdf * existing.weight + normalizedTSDF * frameWeight) / newWeight
+                    existing.weight = newWeight
+                    if colorW > 0 {
+                        existing.colorSum += rgb * colorW
+                        existing.colorWeight += colorW
+                    }
+                    voxels[key] = existing
+                } else {
+                    voxels[key] = VoxelData(
+                        tsdf: normalizedTSDF,
+                        weight: frameWeight,
+                        colorSum: colorW > 0 ? rgb * colorW : .zero,
+                        colorWeight: colorW
+                    )
+                }
+            }
+
+            // 2. Sparse free-space carving: sample 2 points in front of the surface to erode false ghost voxels
+            if rayLen > trunc * 2.5 {
+                for frac in [0.45 as Float, 0.72 as Float] {
+                    let freePos = cameraPosition + dir * (rayLen * frac)
+                    let freeKey = VoxelKey(
+                        Int32(floor(freePos.x * invVoxel)),
+                        Int32(floor(freePos.y * invVoxel)),
+                        Int32(floor(freePos.z * invVoxel))
+                    )
+                    if var ghost = voxels[freeKey], ghost.tsdf < 0.2 {
+                        // Push ghost voxel toward positive free space
+                        let carveW = frameWeight * 0.65
+                        let totalW = ghost.weight + carveW
+                        ghost.tsdf = (ghost.tsdf * ghost.weight + 1.0 * carveW) / totalW
+                        ghost.weight = totalW
+                        voxels[freeKey] = ghost
+                    }
+                }
+            }
+        }
+    }
+
+    /// Extracts a true 3D manifold triangle mesh using 3D Surface Nets over all voxels
+    /// meeting `minConfidenceWeight`, preserving full 3D overhangs, chairs, walls, and ground.
+    public func extractSurfaceNetsMesh(minConfidenceWeight: Float = 1.0) -> TerrainMesh {
+        // 1. Collect surface-crossing cells (cells whose 8 corners contain both tsdf < 0 and tsdf >= 0)
+        var cellToVertexIndex: [VoxelKey: Int] = [:]
+        var vertices: [[Double]] = []
+        var colors: [[UInt8]] = []
+
+        let cornerOffsets: [(Int32, Int32, Int32)] = [
+            (0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0),
+            (0, 0, 1), (1, 0, 1), (0, 1, 1), (1, 1, 1)
+        ]
+        let cubeEdges: [(Int, Int)] = [
+            (0, 1), (2, 3), (4, 5), (6, 7),
+            (0, 2), (1, 3), (4, 6), (5, 7),
+            (0, 4), (1, 5), (2, 6), (3, 7)
+        ]
+
+        // Only cells adjacent to an allocated voxel can contain a zero-crossing
+        var candidateCells: Set<VoxelKey> = []
+        candidateCells.reserveCapacity(voxels.count)
+        for (k, v) in voxels where v.weight >= minConfidenceWeight && abs(v.tsdf) < 0.85 {
+            for ox: Int32 in -1...0 {
+                for oy: Int32 in -1...0 {
+                    for oz: Int32 in -1...0 {
+                        candidateCells.insert(VoxelKey(k.x + ox, k.y + oy, k.z + oz))
+                    }
+                }
+            }
+        }
+
+        for cell in candidateCells {
+            var vals = [Float](repeating: 1.0, count: 8)
+            var validCorners = 0
+            var colSum = SIMD3<Float>(0, 0, 0)
+            var colW: Float = 0.0
+
+            for (ci, off) in cornerOffsets.enumerated() {
+                let ck = VoxelKey(cell.x + off.0, cell.y + off.1, cell.z + off.2)
+                if let d = voxels[ck], d.weight >= minConfidenceWeight {
+                    vals[ci] = d.tsdf
+                    validCorners += 1
+                    if d.colorWeight > 0 {
+                        colSum += (d.colorSum / d.colorWeight) * d.weight
+                        colW += d.weight
+                    }
+                }
+            }
+            guard validCorners >= 4 else { continue }
+
+            var crossingSum = SIMD3<Float>(0, 0, 0)
+            var crossingCount = 0
+            for (a, b) in cubeEdges {
+                let va = vals[a], vb = vals[b]
+                if (va < 0 && vb >= 0) || (vb < 0 && va >= 0) {
+                    let t = va / (va - vb)
+                    let oa = cornerOffsets[a]
+                    let ob = cornerOffsets[b]
+                    let px = Float(cell.x + oa.0) + t * Float(ob.0 - oa.0)
+                    let py = Float(cell.y + oa.1) + t * Float(ob.1 - oa.1)
+                    let pz = Float(cell.z + oa.2) + t * Float(ob.2 - oa.2)
+                    crossingSum += SIMD3<Float>(px, py, pz)
+                    crossingCount += 1
+                }
+            }
+
+            guard crossingCount > 0 else { continue }
+            let center = (crossingSum / Float(crossingCount)) * voxelSize
+            cellToVertexIndex[cell] = vertices.count
+            vertices.append([Double(center.x), Double(center.y), Double(center.z)])
+
+            if colW > 0 {
+                let avg = colSum / colW
+                colors.append([
+                    UInt8(clamping: Int(avg.x.rounded())),
+                    UInt8(clamping: Int(avg.y.rounded())),
+                    UInt8(clamping: Int(avg.z.rounded()))
+                ])
+            } else {
+                colors.append([150, 154, 150])
+            }
+        }
+
+        // 2. Emit 2 triangles (1 quad) for every sign-changing grid edge shared by 4 surface cells
+        var triangles: [(Int, Int, Int)] = []
+        triangles.reserveCapacity(vertices.count * 2)
+
+        for (cell, v0) in cellToVertexIndex {
+            let d0 = voxels[cell]?.tsdf ?? 1.0
+
+            // Edge along +X: shared by (x, y, z), (x, y-1, z), (x, y-1, z-1), (x, y, z-1)
+            let dx = voxels[VoxelKey(cell.x + 1, cell.y, cell.z)]?.tsdf ?? 1.0
+            if (d0 < 0) != (dx < 0),
+               let v1 = cellToVertexIndex[VoxelKey(cell.x, cell.y - 1, cell.z)],
+               let v2 = cellToVertexIndex[VoxelKey(cell.x, cell.y - 1, cell.z - 1)],
+               let v3 = cellToVertexIndex[VoxelKey(cell.x, cell.y, cell.z - 1)] {
+                if d0 < 0 {
+                    triangles.append((v0, v1, v2))
+                    triangles.append((v0, v2, v3))
+                } else {
+                    triangles.append((v0, v2, v1))
+                    triangles.append((v0, v3, v2))
+                }
+            }
+
+            // Edge along +Y: shared by (x, y, z), (x, y, z-1), (x-1, y, z-1), (x-1, y, z)
+            let dy = voxels[VoxelKey(cell.x, cell.y + 1, cell.z)]?.tsdf ?? 1.0
+            if (d0 < 0) != (dy < 0),
+               let v1 = cellToVertexIndex[VoxelKey(cell.x, cell.y, cell.z - 1)],
+               let v2 = cellToVertexIndex[VoxelKey(cell.x - 1, cell.y, cell.z - 1)],
+               let v3 = cellToVertexIndex[VoxelKey(cell.x - 1, cell.y, cell.z)] {
+                if d0 < 0 {
+                    triangles.append((v0, v1, v2))
+                    triangles.append((v0, v2, v3))
+                } else {
+                    triangles.append((v0, v2, v1))
+                    triangles.append((v0, v3, v2))
+                }
+            }
+
+            // Edge along +Z: shared by (x, y, z), (x-1, y, z), (x-1, y-1, z), (x, y-1, z)
+            let dz = voxels[VoxelKey(cell.x, cell.y, cell.z + 1)]?.tsdf ?? 1.0
+            if (d0 < 0) != (dz < 0),
+               let v1 = cellToVertexIndex[VoxelKey(cell.x - 1, cell.y, cell.z)],
+               let v2 = cellToVertexIndex[VoxelKey(cell.x - 1, cell.y - 1, cell.z)],
+               let v3 = cellToVertexIndex[VoxelKey(cell.x, cell.y - 1, cell.z)] {
+                if d0 < 0 {
+                    triangles.append((v0, v1, v2))
+                    triangles.append((v0, v2, v3))
+                } else {
+                    triangles.append((v0, v2, v1))
+                    triangles.append((v0, v3, v2))
+                }
+            }
+        }
+
+        return TerrainMesh(vertices: vertices, triangles: triangles, vertexColors: colors)
+    }
+
+    /// Fast high-confidence colored point-cloud snapshot for live frame-by-frame reconstruction preview.
+    public func extractColoredPreviewCloud(minConfidenceWeight: Float = 1.0, maxPoints: Int = 8000) -> TerrainMesh {
+        var verts: [[Double]] = []
+        var cols: [[UInt8]] = []
+        let candidates = voxels.filter { $0.value.weight >= minConfidenceWeight && abs($0.value.tsdf) <= 0.45 }
+        let strideStep = max(1, candidates.count / max(1, maxPoints))
+        var idx = 0
+        for (k, d) in candidates {
+            defer { idx += 1 }
+            guard idx % strideStep == 0 else { continue }
+            let px = (Double(k.x) + 0.5) * Double(voxelSize)
+            let py = (Double(k.y) + 0.5) * Double(voxelSize)
+            let pz = (Double(k.z) + 0.5) * Double(voxelSize)
+            verts.append([px, py, pz])
+            if d.colorWeight > 0 {
+                let avg = d.colorSum / d.colorWeight
+                cols.append([
+                    UInt8(clamping: Int(avg.x.rounded())),
+                    UInt8(clamping: Int(avg.y.rounded())),
+                    UInt8(clamping: Int(avg.z.rounded()))
+                ])
+            } else {
+                cols.append([150, 154, 150])
+            }
+        }
+        return TerrainMesh(vertices: verts, triangles: [], vertexColors: cols)
+    }
+}

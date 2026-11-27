@@ -7,19 +7,22 @@ import JianshanDomain
 public struct KeyframeFilterConfiguration: Sendable {
     public var minTranslationMeters: Float
     public var minRotationDegrees: Float
+    public var dwellRefinementSeconds: TimeInterval
     public var minLaplacianVariance: Double
     public var maxAngularVelocityRadPerSec: Double
     public var voxelLeafSizeMeters: Float
 
     public init(
-        minTranslationMeters: Float = 0.30,
-        minRotationDegrees: Float = 15.0,
-        minLaplacianVariance: Double = 45.0,
-        maxAngularVelocityRadPerSec: Double = 1.6,
-        voxelLeafSizeMeters: Float = 0.08
+        minTranslationMeters: Float = 0.18,
+        minRotationDegrees: Float = 10.0,
+        dwellRefinementSeconds: TimeInterval = 1.25,
+        minLaplacianVariance: Double = 38.0,
+        maxAngularVelocityRadPerSec: Double = 1.8,
+        voxelLeafSizeMeters: Float = 0.06
     ) {
         self.minTranslationMeters = minTranslationMeters
         self.minRotationDegrees = minRotationDegrees
+        self.dwellRefinementSeconds = dwellRefinementSeconds
         self.minLaplacianVariance = minLaplacianVariance
         self.maxAngularVelocityRadPerSec = maxAngularVelocityRadPerSec
         self.voxelLeafSizeMeters = voxelLeafSizeMeters
@@ -47,6 +50,7 @@ public struct KeyframeFilter: Sendable {
     public func evaluate(
         currentTransform: simd_float4x4,
         lastTransform: simd_float4x4?,
+        secondsSinceLastCapture: TimeInterval = 0,
         sharpnessScore: Double,
         angularVelocityRadPerSec: Double,
         ambientIntensityLux: Double? = nil
@@ -105,10 +109,11 @@ public struct KeyframeFilter: Sendable {
         let angleRad = 2.0 * acos(dotVal)
         let angleDeg = angleRad * 180.0 / .pi
 
-        // Heuristic overlap estimate assuming ~65 deg FOV at 2m nominal terrain distance
         let overlap = max(0.0, min(1.0, 1.0 - Double(dist) / 2.2 - Double(angleDeg) / 70.0))
-        let warning: CaptureQualityWarning? = overlap < 0.55 ? .lowOverlap : nil
-        let triggered = dist >= config.minTranslationMeters || angleDeg >= config.minRotationDegrees
+        let warning: CaptureQualityWarning? = overlap < 0.50 ? .lowOverlap : nil
+        // Trigger on baseline motion OR when user lingers over a complex object for extra detail
+        let dwellTriggered = secondsSinceLastCapture >= config.dwellRefinementSeconds && (dist >= 0.03 || angleDeg >= 2.5)
+        let triggered = dist >= config.minTranslationMeters || angleDeg >= config.minRotationDegrees || dwellTriggered
 
         return KeyframeEvaluation(
             shouldCapture: triggered,

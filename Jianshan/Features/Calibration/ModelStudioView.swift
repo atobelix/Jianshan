@@ -40,6 +40,26 @@ public struct ModelStudioView: View {
                     toastPill(status, isError: false)
                 }
 
+                if let dist = viewModel.measuredDistanceMeters {
+                    HStack(spacing: 10) {
+                        Image(systemName: "ruler.fill")
+                            .foregroundStyle(.teal)
+                        Text(dist < 1.0 ? String(format: "%.1f cm", dist * 100.0) : String(format: "%.3f m", dist))
+                            .font(.headline.weight(.bold))
+                            .monospacedDigit()
+                        Button {
+                            viewModel.clearMeasurement()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .foregroundStyle(.white)
+                }
+
                 if let probe = viewModel.latestProbe {
                     ElevationProbeBubble(reading: probe) {
                         viewModel.latestProbe = nil
@@ -141,6 +161,19 @@ public struct ModelStudioView: View {
 
             Spacer()
 
+            Button {
+                viewModel.toggleMeasureMode()
+            } label: {
+                Image(systemName: "ruler")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 40, height: 40)
+                    .background(
+                        viewModel.interactionMode == .measureDistance ? AnyShapeStyle(Color.teal) : AnyShapeStyle(.ultraThinMaterial),
+                        in: Circle()
+                    )
+                    .foregroundStyle(viewModel.interactionMode == .measureDistance ? .black : .white)
+            }
+
             Menu {
                 Button("控制点配准 (GCP)", systemImage: "mappin.and.ellipse") {
                     showingCalibrationSheet = true
@@ -168,9 +201,22 @@ public struct ModelStudioView: View {
 
     private var activeModeBanner: some View {
         HStack(spacing: 10) {
-            Text(viewModel.interactionMode == .pickGCP ? "点击地形表面放置控制点" : "依次点击标尺两端点")
+            let promptText: String = {
+                switch viewModel.interactionMode {
+                case .measureDistance:
+                    return viewModel.measureStartPoint == nil ? "点击起点测量 3D 距离" : "点击终点完成测距"
+                case .pickGCP:
+                    return "点击模型表面放置控制点"
+                case .scaleBar:
+                    return "依次点击标尺两端点"
+                case .probe:
+                    return ""
+                }
+            }()
+            Text(promptText)
                 .font(.caption.weight(.semibold))
-            Button("取消") {
+            Button("完成") {
+                viewModel.clearMeasurement()
                 viewModel.interactionMode = .probe
                 viewModel.scaleBarPoints.removeAll()
             }

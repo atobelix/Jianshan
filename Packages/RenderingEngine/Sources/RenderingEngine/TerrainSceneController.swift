@@ -8,17 +8,17 @@ import JianshanDomain
 import ProjectStorage
 
 public enum TerrainRenderMode: String, CaseIterable, Identifiable, Sendable {
-    case realColor = "真实影像"
+    case realColor = "真实空间"
     case hypsometric = "高程设色"
 
     public var id: String { rawValue }
 }
 
-/// Controls the 3D terrain RealityKit scene:
-/// - Loads real reconstructed `.usdz`, `.obj`, or `.ply` terrain models
-/// - Supports live iterative preview mesh updates during reconstruction
-/// - Switches seamlessly between `.realColor` (photographic RGB TextureResource)
-///   and `.hypsometric` (model-space locked Metal elevation shader + contours)
+/// Controls the 3D RealityKit spatial viewport:
+/// - Universal per-triangle RGB texture atlas for arbitrary 3D Surface Nets / TSDF meshes (1 draw call)
+/// - Single-draw-call batched colored 3D surfel preview during live frame-by-frame trajectory fusion
+/// - Live camera-trajectory frustum replay animation highlighting the active pose
+/// - Apple-Measure-style 3D point-to-point distance line & endpoint pins
 @MainActor
 public final class TerrainSceneController {
     public private(set) var arView: ARView?
@@ -28,6 +28,8 @@ public final class TerrainSceneController {
 
     private let terrainRoot = AnchorEntity(world: .zero)
     private let gcpPinContainer = Entity()
+    private let trajectoryContainer = Entity()
+    private let measureContainer = Entity()
     private var terrainEntity: ModelEntity?
     private var realColorMaterial: RealityKit.Material?
     private var hypsometricMaterial: CustomMaterial?
@@ -35,10 +37,11 @@ public final class TerrainSceneController {
     private let meshIO = TerrainMeshIO()
 
     private var yaw: Float = 0.0
-    private var pitch: Float = 0.42
+    private var pitch: Float = 0.38
     private var zoomScale: Float = 1.0
     private var panOffset: SIMD3<Float> = .zero
     private var meshCenterOffset: SIMD3<Float> = .zero
+    private var hasInitializedCameraFit = false
 
     public var minElevation: Float = 0.0
     public var maxElevation: Float = 5.0
@@ -47,6 +50,8 @@ public final class TerrainSceneController {
 
     public init() {
         terrainRoot.addChild(gcpPinContainer)
+        terrainRoot.addChild(trajectoryContainer)
+        terrainRoot.addChild(measureContainer)
     }
 
     public func attach(to view: ARView) {
@@ -64,6 +69,7 @@ public final class TerrainSceneController {
         loadedMesh = nil
         hasLoadedModel = false
         realColorMaterial = nil
+        hasInitializedCameraFit = false
 
         guard let url, FileManager.default.fileExists(atPath: url.path) else {
             return
@@ -73,8 +79,10 @@ public final class TerrainSceneController {
         if ext == "usdz", let loaded = try? ModelEntity.loadModel(contentsOf: url) {
             terrainEntity = loaded
             loaded.generateCollisionShapes(recursive: true)
-            terrainRoot.addChild(loaded)
             let bounds = loaded.visualBounds(relativeTo: loaded)
+            self.meshCenterOffset = bounds.center
+            loaded.position = -bounds.center
+            terrainRoot.addChild(loaded)
             minElevation = bounds.min.y
             maxElevation = max(bounds.max.y, bounds.min.y + 0.1)
             realColorMaterial = loaded.model?.materials.first
@@ -94,104 +102,233 @@ public final class TerrainSceneController {
         }
 
         guard let mesh = parsedMesh, !mesh.vertices.isEmpty else { return }
-        updatePreviewMesh(mesh)
+        updatePreviewMesh(mesh, resetCameraFit: true)
     }
 
-    /// Replaces the displayed 3D terrain mesh immediately (used both for initial load and live iterative refinement).
-    public func updatePreviewMesh(_ mesh: TerrainMesh) {
+    /// Replaces the displayed 3D space mesh or batched surfel cloud immediately.
+    public func updatePreviewMesh(_ mesh: TerrainMesh, resetCameraFit: Bool = false) {
         terrainEntity?.removeFromParent()
         self.loadedMesh = mesh
+        self.realColorMaterial = nil
 
-        let positions = mesh.vertices.map { SIMD3<Float>(Float($0[0]), Float($0[1]), Float($0[2])) }
         if let range = mesh.elevationRange(axis: 1) {
             minElevation = Float(range.min)
             maxElevation = max(Float(range.max), Float(range.min) + 0.1)
         }
 
+        let entity: ModelEntity?
         if !mesh.triangles.isEmpty {
-            var indices: [UInt32] = []
-            indices.reserveCapacity(mesh.triangles.count * 3)
-            for (a, b, c) in mesh.triangles {
-                indices.append(UInt32(a))
-                indices.append(UInt32(b))
-                indices.append(UInt32(c))
-            }
-
-            var descriptor = MeshDescriptor(name: "ReconstructedTerrain")
-            descriptor.positions = MeshBuffers.Positions(positions)
-            descriptor.primitives = .triangles(indices)
-
-            if let gw = mesh.gridWidth, let gh = mesh.gridHeight, gw * gh == mesh.vertices.count {
-                var uvs: [SIMD2<Float>] = []
-                uvs.reserveCapacity(mesh.vertices.count)
-                for r in 0..<gh {
-                    let v = Float(r) / Float(max(1, gh - 1))
-                    for c in 0..<gw {
-                        let u = Float(c) / Float(max(1, gw - 1))
-                        uvs.append(SIMD2<Float>(u, 1.0 - v))
-                    }
-                }
-                descriptor.textureCoordinates = MeshBuffers.TextureCoordinates(uvs)
-                if mesh.hasRGBColors, let tex = makeRGBTexture(colors: mesh.vertexColors, width: gw, height: gh) {
-                    var pbr = PhysicallyBasedMaterial()
-                    pbr.baseColor = .init(texture: .init(tex))
-                    pbr.roughness = 0.85
-                    pbr.metallic = 0.0
-                    pbr.faceCulling = .none
-                    self.realColorMaterial = pbr
-                }
-            }
-
-            if self.realColorMaterial == nil {
-                var fallback = PhysicallyBasedMaterial()
-                fallback.baseColor = .init(tint: UIColor(red: 0.52, green: 0.55, blue: 0.53, alpha: 1.0))
-                fallback.roughness = 0.85
-                fallback.faceCulling = .none
-                self.realColorMaterial = fallback
-            }
-
-            if let resource = try? MeshResource.generate(from: [descriptor]) {
-                let entity = ModelEntity(mesh: resource)
-                entity.generateCollisionShapes(recursive: false)
-                // Auto-center terrain around its bounding box center & auto-fit scale on screen
-                let bounds = entity.visualBounds(relativeTo: entity)
-                self.meshCenterOffset = bounds.center
-                entity.position = -bounds.center
-                let extent = max(bounds.extents.x, max(bounds.extents.z, 0.2))
-                self.zoomScale = simd_clamp(1.35 / extent, 0.25, 4.0)
-                terrainEntity = entity
-                terrainRoot.addChild(entity)
-                hasLoadedModel = true
-                buildHypsometricMaterial()
-                applyActiveMaterial()
-                applyCameraTransform()
-            }
+            entity = makeArbitrary3DMeshEntity(from: mesh)
         } else {
-            let cloudRoot = ModelEntity()
-            let dot = MeshResource.generateSphere(radius: 0.012)
-            let defaultMat = UnlitMaterial(color: UIColor(red: 0.22, green: 0.80, blue: 0.74, alpha: 0.9))
-            let hasRGB = mesh.hasRGBColors
-            for (idx, p) in positions.prefix(1200).enumerated() {
-                let mat: UnlitMaterial
-                if hasRGB {
-                    let c = mesh.vertexColors[idx]
-                    mat = UnlitMaterial(color: UIColor(
-                        red: CGFloat(c[0]) / 255.0,
-                        green: CGFloat(c[1]) / 255.0,
-                        blue: CGFloat(c[2]) / 255.0,
-                        alpha: 0.95
-                    ))
-                } else {
-                    mat = defaultMat
-                }
-                let node = ModelEntity(mesh: dot, materials: [mat])
-                node.position = p
-                cloudRoot.addChild(node)
-            }
-            terrainEntity = cloudRoot
-            terrainRoot.addChild(cloudRoot)
-            hasLoadedModel = true
+            entity = makeBatchedSurfelCloudEntity(from: mesh)
         }
+
+        guard let entity else { return }
+        let bounds = entity.visualBounds(relativeTo: entity)
+        if !hasInitializedCameraFit || resetCameraFit {
+            self.meshCenterOffset = bounds.center
+            let extent = max(bounds.extents.x, max(bounds.extents.y, max(bounds.extents.z, 0.25)))
+            self.zoomScale = simd_clamp(1.35 / extent, 0.25, 4.0)
+            self.hasInitializedCameraFit = true
+        }
+        entity.position = -meshCenterOffset
+        terrainEntity = entity
+        terrainRoot.addChild(entity)
+        hasLoadedModel = true
+        buildHypsometricMaterial()
+        applyActiveMaterial()
+        applyCameraTransform()
+    }
+
+    /// Renders arbitrary 3D triangle meshes (Surface Nets / TSDF / Heightfield) with sharp per-triangle
+    /// packed RGB texture atlas in 1 single draw call.
+    private func makeArbitrary3DMeshEntity(from mesh: TerrainMesh) -> ModelEntity? {
+        let triCount = mesh.triangles.count
+        guard triCount > 0 else { return nil }
+        let hasRGB = mesh.hasRGBColors
+
+        // Unroll vertices per triangle so every triangle maps cleanly to its own packed RGB texel
+        var positions: [SIMD3<Float>] = []
+        var uvs: [SIMD2<Float>] = []
+        var indices: [UInt32] = []
+        positions.reserveCapacity(triCount * 3)
+        uvs.reserveCapacity(triCount * 3)
+        indices.reserveCapacity(triCount * 3)
+
+        let atlasSide = max(2, Int(ceil(sqrt(Double(triCount)))))
+        var atlasColors = [[UInt8]](repeating: [150, 154, 150], count: atlasSide * atlasSide)
+
+        for (tIdx, tri) in mesh.triangles.enumerated() {
+            guard tri.0 < mesh.vertices.count, tri.1 < mesh.vertices.count, tri.2 < mesh.vertices.count else {
+                continue
+            }
+            let v0 = mesh.vertices[tri.0]
+            let v1 = mesh.vertices[tri.1]
+            let v2 = mesh.vertices[tri.2]
+            let base = UInt32(positions.count)
+            positions.append(SIMD3<Float>(Float(v0[0]), Float(v0[1]), Float(v0[2])))
+            positions.append(SIMD3<Float>(Float(v1[0]), Float(v1[1]), Float(v1[2])))
+            positions.append(SIMD3<Float>(Float(v2[0]), Float(v2[1]), Float(v2[2])))
+            indices.append(contentsOf: [base, base + 1, base + 2])
+
+            let col = tIdx % atlasSide
+            let row = tIdx / atlasSide
+            let u = (Float(col) + 0.5) / Float(atlasSide)
+            let v = 1.0 - (Float(row) + 0.5) / Float(atlasSide)
+            let uv = SIMD2<Float>(u, v)
+            uvs.append(contentsOf: [uv, uv, uv])
+
+            if hasRGB {
+                let c0 = mesh.vertexColors[tri.0]
+                let c1 = mesh.vertexColors[tri.1]
+                let c2 = mesh.vertexColors[tri.2]
+                atlasColors[row * atlasSide + col] = [
+                    UInt8((Int(c0[0]) + Int(c1[0]) + Int(c2[0])) / 3),
+                    UInt8((Int(c0[1]) + Int(c1[1]) + Int(c2[1])) / 3),
+                    UInt8((Int(c0[2]) + Int(c1[2]) + Int(c2[2])) / 3)
+                ]
+            }
+        }
+
+        var descriptor = MeshDescriptor(name: "Spatial3DMesh")
+        descriptor.positions = MeshBuffers.Positions(positions)
+        descriptor.textureCoordinates = MeshBuffers.TextureCoordinates(uvs)
+        descriptor.primitives = .triangles(indices)
+
+        if let tex = makeRGBTexture(colors: atlasColors, width: atlasSide, height: atlasSide) {
+            var pbr = PhysicallyBasedMaterial()
+            pbr.baseColor = .init(texture: .init(tex))
+            pbr.roughness = 0.85
+            pbr.metallic = 0.0
+            pbr.faceCulling = .none
+            self.realColorMaterial = pbr
+        }
+
+        guard let resource = try? MeshResource.generate(from: [descriptor]) else { return nil }
+        let entity = ModelEntity(mesh: resource)
+        entity.generateCollisionShapes(recursive: false)
+        return entity
+    }
+
+    /// Renders up to 5,000 colored 3D surfels in ONE batched draw call during frame-by-frame reconstruction.
+    private func makeBatchedSurfelCloudEntity(from mesh: TerrainMesh) -> ModelEntity? {
+        let count = min(mesh.vertices.count, 5000)
+        guard count > 0 else { return nil }
+        let hasRGB = mesh.hasRGBColors
+        let halfSize: Float = 0.014
+
+        var positions: [SIMD3<Float>] = []
+        var uvs: [SIMD2<Float>] = []
+        var indices: [UInt32] = []
+        positions.reserveCapacity(count * 4)
+        uvs.reserveCapacity(count * 4)
+        indices.reserveCapacity(count * 6)
+
+        let atlasSide = max(2, Int(ceil(sqrt(Double(count)))))
+        var atlasColors = [[UInt8]](repeating: [150, 154, 150], count: atlasSide * atlasSide)
+
+        for i in 0..<count {
+            let v = mesh.vertices[i]
+            let p = SIMD3<Float>(Float(v[0]), Float(v[1]), Float(v[2]))
+            let base = UInt32(positions.count)
+            positions.append(p + SIMD3<Float>(-halfSize, -halfSize, 0))
+            positions.append(p + SIMD3<Float>( halfSize, -halfSize, 0))
+            positions.append(p + SIMD3<Float>( halfSize,  halfSize, 0))
+            positions.append(p + SIMD3<Float>(-halfSize,  halfSize, 0))
+            indices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 3])
+
+            let col = i % atlasSide
+            let row = i / atlasSide
+            let uv = SIMD2<Float>((Float(col) + 0.5) / Float(atlasSide), 1.0 - (Float(row) + 0.5) / Float(atlasSide))
+            uvs.append(contentsOf: [uv, uv, uv, uv])
+            if hasRGB {
+                atlasColors[row * atlasSide + col] = mesh.vertexColors[i]
+            }
+        }
+
+        var descriptor = MeshDescriptor(name: "SurfelCloud")
+        descriptor.positions = MeshBuffers.Positions(positions)
+        descriptor.textureCoordinates = MeshBuffers.TextureCoordinates(uvs)
+        descriptor.primitives = .triangles(indices)
+
+        if let tex = makeRGBTexture(colors: atlasColors, width: atlasSide, height: atlasSide) {
+            var mat = UnlitMaterial()
+            mat.color = .init(texture: .init(tex))
+            mat.faceCulling = .none
+            self.realColorMaterial = mat
+        }
+
+        guard let resource = try? MeshResource.generate(from: [descriptor]) else { return nil }
+        return ModelEntity(mesh: resource)
+    }
+
+    /// Animates the camera trajectory during reconstruction, highlighting the currently fused pose.
+    public func updateCameraTrajectory(_ poses: [[Float]]?, activeIndex: Int?) {
+        trajectoryContainer.children.removeAll()
+        guard let poses, !poses.isEmpty else { return }
+
+        let coneMesh = Self.makeFrustumMesh()
+        var passiveMat = UnlitMaterial(color: UIColor(white: 0.85, alpha: 0.25))
+        passiveMat.blending = .transparent(opacity: 0.25)
+        let activeMat = UnlitMaterial(color: UIColor(red: 0.16, green: 0.90, blue: 0.82, alpha: 0.95))
+
+        for (idx, raw) in poses.enumerated() where raw.count == 16 {
+            let mat = (idx == activeIndex) ? activeMat : passiveMat
+            let cone = ModelEntity(mesh: coneMesh, materials: [mat])
+            var m = simd_float4x4(
+                SIMD4<Float>(raw[0], raw[1], raw[2], raw[3]),
+                SIMD4<Float>(raw[4], raw[5], raw[6], raw[7]),
+                SIMD4<Float>(raw[8], raw[9], raw[10], raw[11]),
+                SIMD4<Float>(raw[12], raw[13], raw[14], raw[15])
+            )
+            m.columns.3.x -= meshCenterOffset.x
+            m.columns.3.y -= meshCenterOffset.y
+            m.columns.3.z -= meshCenterOffset.z
+            cone.transform = Transform(matrix: m)
+            if idx == activeIndex {
+                cone.scale = SIMD3<Float>(repeating: 1.45)
+            }
+            trajectoryContainer.addChild(cone)
+        }
+    }
+
+    /// Renders an Apple-Measure-style 3D distance line & endpoint pins between two local 3D points.
+    public func renderMeasurementLine(from pA: [Double], to pB: [Double]?) {
+        measureContainer.children.removeAll()
+        guard pA.count == 3 else { return }
+        let a = SIMD3<Float>(Float(pA[0]), Float(pA[1]), Float(pA[2])) - meshCenterOffset
+        let pinMesh = MeshResource.generateSphere(radius: 0.018)
+        let pinMat = UnlitMaterial(color: .white)
+
+        let pinA = ModelEntity(mesh: pinMesh, materials: [pinMat])
+        pinA.position = a
+        measureContainer.addChild(pinA)
+
+        guard let pB, pB.count == 3 else { return }
+        let b = SIMD3<Float>(Float(pB[0]), Float(pB[1]), Float(pB[2])) - meshCenterOffset
+        let pinB = ModelEntity(mesh: pinMesh, materials: [pinMat])
+        pinB.position = b
+        measureContainer.addChild(pinB)
+
+        let delta = b - a
+        let length = simd_length(delta)
+        guard length > 0.002 else { return }
+
+        let lineMesh = MeshResource.generateBox(width: 0.008, height: length, depth: 0.008, cornerRadius: 0.004)
+        let lineMat = UnlitMaterial(color: UIColor(red: 0.16, green: 0.90, blue: 0.82, alpha: 1.0))
+        let line = ModelEntity(mesh: lineMesh, materials: [lineMat])
+        line.position = (a + b) * 0.5
+        let dir = simd_normalize(delta)
+        let up = SIMD3<Float>(0, 1, 0)
+        let dotVal = simd_clamp(simd_dot(up, dir), -1.0, 1.0)
+        if abs(dotVal) < 0.9999 {
+            line.orientation = simd_quatf(angle: acos(dotVal), axis: simd_normalize(simd_cross(up, dir)))
+        }
+        measureContainer.addChild(line)
+    }
+
+    public func clearMeasurementLine() {
+        measureContainer.children.removeAll()
     }
 
     public func setRenderMode(_ mode: TerrainRenderMode) {
@@ -235,7 +372,7 @@ public final class TerrainSceneController {
 
     public func renderControlPointPins(_ points: [ControlPoint]) {
         gcpPinContainer.children.removeAll()
-        let sphere = MeshResource.generateSphere(radius: 0.028)
+        let sphere = MeshResource.generateSphere(radius: 0.024)
         let normalMat = UnlitMaterial(color: UIColor(red: 0.16, green: 0.84, blue: 0.76, alpha: 1.0))
         let outlierMat = UnlitMaterial(color: UIColor(red: 0.95, green: 0.25, blue: 0.25, alpha: 1.0))
 
@@ -279,7 +416,7 @@ public final class TerrainSceneController {
 
     public func focusOnLocalPoint(_ point: [Double]) {
         guard point.count == 3 else { return }
-        panOffset = SIMD3<Float>(-Float(point[0]), -Float(point[1]), -Float(point[2])) * 0.45
+        panOffset = -(SIMD3<Float>(Float(point[0]), Float(point[1]), Float(point[2])) - meshCenterOffset) * 0.45
         applyCameraTransform()
     }
 
@@ -288,7 +425,7 @@ public final class TerrainSceneController {
         let rotX = simd_quatf(angle: pitch, axis: SIMD3<Float>(1, 0, 0))
         terrainRoot.orientation = rotX * rotY
         terrainRoot.scale = SIMD3<Float>(repeating: zoomScale)
-        terrainRoot.position = panOffset + SIMD3<Float>(0, -0.2, -1.8)
+        terrainRoot.position = panOffset + SIMD3<Float>(0, -0.15, -1.8)
     }
 
     private func buildHypsometricMaterial() {
@@ -296,10 +433,7 @@ public final class TerrainSceneController {
               let library = device.makeDefaultLibrary() else {
             return
         }
-        let surfaceShader = CustomMaterial.SurfaceShader(
-            named: "elevation_terrain_surface",
-            in: library
-        )
+        let surfaceShader = CustomMaterial.SurfaceShader(named: "elevation_terrain_surface", in: library)
         if var material = try? CustomMaterial(surfaceShader: surfaceShader, lightingModel: .lit) {
             material.custom.value = SIMD4<Float>(minElevation, maxElevation, contourInterval, showContours ? 1.0 : 0.0)
             material.faceCulling = .none
@@ -319,6 +453,17 @@ public final class TerrainSceneController {
                 entity.model?.materials = [hypsometricMaterial]
             }
         }
+    }
+
+    private static func makeFrustumMesh() -> MeshResource {
+        let w: Float = 0.025, h: Float = 0.017, d: Float = -0.05
+        let positions: [SIMD3<Float>] = [
+            .zero, SIMD3(-w, h, d), SIMD3(w, h, d), SIMD3(w, -h, d), SIMD3(-w, -h, d)
+        ]
+        var desc = MeshDescriptor(name: "TrackFrustum")
+        desc.positions = MeshBuffers.Positions(positions)
+        desc.primitives = .triangles([0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1])
+        return (try? MeshResource.generate(from: [desc])) ?? MeshResource.generateBox(size: 0.03)
     }
 
     private func makeRGBTexture(colors: [[UInt8]], width: Int, height: Int) -> TextureResource? {
@@ -342,7 +487,7 @@ public final class TerrainSceneController {
                 bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
                 provider: provider,
                 decode: nil,
-                shouldInterpolate: true,
+                shouldInterpolate: false,
                 intent: .defaultIntent
               ) else {
             return nil

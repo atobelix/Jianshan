@@ -7,6 +7,7 @@ import ProjectStorage
 
 public enum StudioInteractionMode: String, CaseIterable, Identifiable {
     case probe = "高程探针"
+    case measureDistance = "距离测量"
     case pickGCP = "表面打点"
     case scaleBar = "标尺定标"
 
@@ -30,6 +31,8 @@ public final class ModelStudioViewModel {
     public var pendingNewGCP: ControlPoint?
     public var scaleBarPoints: [[Double]] = []
     public var showingScaleBarPrompt = false
+    public var measureStartPoint: [Double]?
+    public var measuredDistanceMeters: Double?
 
     public var contourInterval: Float = 0.5
     public var showContours: Bool = true
@@ -126,6 +129,19 @@ public final class ModelStudioViewModel {
         switch interactionMode {
         case .probe:
             latestProbe = reading
+        case .measureDistance:
+            if let start = measureStartPoint {
+                let pA = calibration.transform?.apply(to: start) ?? start
+                let pB = calibration.transform?.apply(to: reading.localPoint) ?? reading.localPoint
+                let dx = pB[0] - pA[0], dy = pB[1] - pA[1], dz = pB[2] - pA[2]
+                measuredDistanceMeters = sqrt(dx * dx + dy * dy + dz * dz)
+                sceneController.renderMeasurementLine(from: start, to: reading.localPoint)
+                measureStartPoint = nil
+            } else {
+                measuredDistanceMeters = nil
+                measureStartPoint = reading.localPoint
+                sceneController.renderMeasurementLine(from: reading.localPoint, to: nil)
+            }
         case .pickGCP:
             let nextIdx = calibration.controlPoints.count + 1
             pendingNewGCP = ControlPoint(
@@ -167,6 +183,23 @@ public final class ModelStudioViewModel {
         }
     }
 
+    public func clearMeasurement() {
+        measureStartPoint = nil
+        measuredDistanceMeters = nil
+        sceneController.clearMeasurementLine()
+    }
+
+    public func toggleMeasureMode() {
+        if interactionMode == .measureDistance {
+            clearMeasurement()
+            interactionMode = .probe
+        } else {
+            clearMeasurement()
+            latestProbe = nil
+            interactionMode = .measureDistance
+        }
+    }
+
     public func startReconstruction() {
         guard !isReconstructing else { return }
         isReconstructing = true
@@ -181,11 +214,14 @@ public final class ModelStudioViewModel {
             do {
                 for try await progress in stream {
                     self.reconstructionProgress = progress
-                    // Stream intermediate 3D meshes live to the viewport during iterative smoothing!
                     if let previewMesh = progress.previewMesh {
                         self.sceneController.updatePreviewMesh(previewMesh)
                         self.sceneController.setRenderMode(self.renderMode)
                     }
+                    self.sceneController.updateCameraTrajectory(
+                        progress.cameraTrajectory,
+                        activeIndex: progress.activeCameraIndex
+                    )
                     if let outputURL = progress.outputModelURL {
                         var updated = self.project
                         updated.rawModelRelativePath = "reconstruction/\(outputURL.lastPathComponent)"
@@ -195,6 +231,7 @@ public final class ModelStudioViewModel {
                         if progress.previewMesh == nil {
                             self.sceneController.loadModel(at: outputURL)
                         }
+                        self.sceneController.updateCameraTrajectory(nil, activeIndex: nil)
                         self.hasReconstructedMesh = true
                     }
                 }
