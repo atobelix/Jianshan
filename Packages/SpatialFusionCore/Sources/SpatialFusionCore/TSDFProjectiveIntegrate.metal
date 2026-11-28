@@ -35,6 +35,22 @@ static inline ushort pack_rgb565(uchar r, uchar g, uchar b) {
     return (ushort(r >> 3) << 11) | (ushort(g >> 2) << 5) | ushort(b >> 3);
 }
 
+static inline float smoothDepthAt(device const float* depths, uint w, int cx, int cy) {
+    float c = depths[uint(cy) * w + uint(cx)];
+    if (c <= 0.22f) return 0.0f;
+    float sum = 0.0f, n = 0.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            float v = depths[uint(cy + dy) * w + uint(cx + dx)];
+            if (v > 0.22f && fabs(v - c) < 0.08f * c) {
+                sum += v;
+                n += 1.0f;
+            }
+        }
+    }
+    return n > 0.0f ? (sum / n) : c;
+}
+
 /// GPU 3x3 edge-preserving depth smoothing + camera-space surface normal kernel (Review B10).
 kernel void compute_smoothed_depth_normals(
     device const float*       depths  [[buffer(0)]],
@@ -50,28 +66,12 @@ kernel void compute_smoothed_depth_normals(
         return;
     }
 
-    auto smoothAt = [&](int cx, int cy) -> float {
-        float c = depths[uint(cy) * w + uint(cx)];
-        if (c <= 0.22f) return 0.0f;
-        float sum = 0.0f, n = 0.0f;
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
-                float v = depths[uint(cy + dy) * w + uint(cx + dx)];
-                if (v > 0.22f && fabs(v - c) < 0.08f * c) {
-                    sum += v;
-                    n += 1.0f;
-                }
-            }
-        }
-        return n > 0.0f ? (sum / n) : c;
-    };
-
     int x = int(gid.x), y = int(gid.y);
-    float z  = smoothAt(x, y);
-    float zL = smoothAt(x - 1, y);
-    float zR = smoothAt(x + 1, y);
-    float zU = smoothAt(x, y - 1);
-    float zD = smoothAt(x, y + 1);
+    float z  = smoothDepthAt(depths, w, x, y);
+    float zL = smoothDepthAt(depths, w, x - 1, y);
+    float zR = smoothDepthAt(depths, w, x + 1, y);
+    float zU = smoothDepthAt(depths, w, x, y - 1);
+    float zD = smoothDepthAt(depths, w, x, y + 1);
     if (z <= 0.22f || zL <= 0.22f || zR <= 0.22f || zU <= 0.22f || zD <= 0.22f) {
         normals[idx] = float3(0.0f, 0.0f, 1.0f);
         return;
