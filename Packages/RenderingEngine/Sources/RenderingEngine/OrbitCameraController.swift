@@ -70,11 +70,10 @@ public final class OrbitCameraController {
     public func rayForNormalizedScreen(nx: Float, ny: Float, aspect: Float) -> (origin: SIMD3<Float>, direction: SIMD3<Float>) {
         let tanHalf = tan(fovYRadians * 0.5)
         let basis = cameraBasis
-        let dir = simd_normalize(
-            basis.forward
-            + basis.right * (nx * tanHalf * max(aspect, 0.2))
-            + basis.up * (ny * tanHalf)
-        )
+        let rightTerm: SIMD3<Float> = basis.right * (nx * tanHalf * max(aspect, 0.2))
+        let upTerm: SIMD3<Float> = basis.up * (ny * tanHalf)
+        let rawDir: SIMD3<Float> = basis.forward + rightTerm + upTerm
+        let dir = simd_normalize(rawDir)
         return (cameraPosition, dir)
     }
 
