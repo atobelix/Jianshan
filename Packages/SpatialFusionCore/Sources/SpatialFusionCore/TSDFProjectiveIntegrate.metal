@@ -141,10 +141,11 @@ kernel void tsdf_integrate_chunks_v2(
     float3 surfNormal = normals[pixIdx];
     float nLen = length(surfNormal);
     float cosInc = (nLen > 1e-3f) ? abs(dot(surfNormal / nLen, -viewDir)) : 1.0f;
-    if (cosInc < 0.22f) return;
+    if (cosInc < 0.16f) return;
 
-    float invVarW = 1.0f / max(sigmaZ * sigmaZ * 100.0f, 0.04f);
-    float obsW = p.frameBaseWeight * pixelConf * (cosInc * cosInc) * invVarW;
+    float invVarW = clamp(1.0f / max(sigmaZ * sigmaZ * 100.0f, 0.25f), 0.75f, 4.0f);
+    float effCos = max(cosInc, 0.35f);
+    float obsW = p.frameBaseWeight * pixelConf * effCos * invVarW;
 
     // 4. Confidence-gated low-weight free-space carving
     if (sdf > trunc) {

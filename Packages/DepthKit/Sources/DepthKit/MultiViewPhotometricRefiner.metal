@@ -86,7 +86,7 @@ kernel void narrow_band_plane_sweep(
 
     if (varR < 1.2e-4f || u.neighborCount == 0) {
         outDepth[idx] = z0;
-        outConf[idx] = 0.30f;
+        outConf[idx] = 0.55f;
         return;
     }
     float invStdR = rsqrt(varR);
@@ -173,9 +173,9 @@ kernel void narrow_band_plane_sweep(
     float finalDelta = ((refinedIdx / float(nHyp - 1)) * 2.0f - 1.0f) * u.halfBandFraction;
     if (bestScore > 0.35f) {
         outDepth[idx] = z0 * (1.0f + finalDelta);
-        outConf[idx] = clamp((bestScore + 0.2f) / 1.15f, 0.35f, 1.0f);
+        outConf[idx] = clamp((bestScore + 0.25f) / 1.15f, 0.55f, 1.0f);
     } else {
         outDepth[idx] = z0;
-        outConf[idx] = 0.25f;
+        outConf[idx] = 0.50f;
     }
 }

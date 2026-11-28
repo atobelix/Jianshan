@@ -110,14 +110,14 @@ public final class MultiViewPhotometricRefiner: @unchecked Sendable {
             )
         }
 
-        // Apply 5x5 window flying-pixel detection + 2px edge-aware erosion (Review Item C)
+        // Apply 5x5 window flying-pixel detection + 1px edge-aware erosion (strictly wider than ±12% sweep band)
         let (filteredDepth, filteredConf, removedCount) = Self.filterFlyingPixels5x5(
             depths: rawRefined.depths,
             confidence: rawRefined.conf,
             width: reference.width,
             height: reference.height,
-            maxRelRange: 0.14,
-            erosionRadius: 2
+            maxRelRange: 0.28,
+            erosionRadius: 1
         )
 
         let denom = Float(max(1, rawRefined.validCount))
@@ -177,10 +177,10 @@ public final class MultiViewPhotometricRefiner: @unchecked Sendable {
                     varR += refPatch[i] * refPatch[i]
                 }
 
-                // Low-texture region: gracefully retain prior depth with capped confidence 0.30 (disables carving)
+                // Low-texture region: retain prior depth with 0.55 confidence (< 0.72 carving gate, prevents plane starvation)
                 if varR < 1.2e-4 || neighbors.isEmpty {
                     outDepth[idx] = z0
-                    outConf[idx] = 0.30
+                    outConf[idx] = 0.55
                     lowTexCount += 1
                     continue
                 }
@@ -266,10 +266,10 @@ public final class MultiViewPhotometricRefiner: @unchecked Sendable {
                 let finalDelta = ((refinedIdx / Float(nHyp - 1)) * 2.0 - 1.0) * halfBandFraction
                 if bestScore > 0.35 {
                     outDepth[idx] = z0 * (1.0 + finalDelta)
-                    outConf[idx] = min(1.0, max(0.35, (bestScore + 0.2) / 1.15))
+                    outConf[idx] = min(1.0, max(0.55, (bestScore + 0.25) / 1.15))
                 } else {
                     outDepth[idx] = z0
-                    outConf[idx] = 0.25
+                    outConf[idx] = 0.50
                 }
             }
         }

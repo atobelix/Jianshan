@@ -246,10 +246,11 @@ public actor TSDFFusionEngine {
                     let surfNormal = normals[pixIdx]
                     let nLen = simd_length(surfNormal)
                     let cosInc = nLen > 1e-3 ? abs(simd_dot(surfNormal / nLen, -viewDir)) : 1.0
-                    guard cosInc >= 0.22 else { continue }
+                    guard cosInc >= 0.16 else { continue }
 
-                    let invVarW = 1.0 / max(sigmaZ * sigmaZ * 100.0, 0.04)
-                    var obsW = frameBaseWeight * pixelConf * (cosInc * cosInc) * invVarW
+                    let invVarW = simd_clamp(1.0 / max(sigmaZ * sigmaZ * 100.0, 0.25), 0.75, 4.0)
+                    let effCos = max(cosInc, 0.35)
+                    var obsW = frameBaseWeight * pixelConf * effCos * invVarW
 
                     if sdf > trunc {
                         guard pixelConf >= 0.72 else { continue }

@@ -440,8 +440,8 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             let centerZ = cxIdx < input.depths.count && input.depths[cxIdx] > 0.1 ? input.depths[cxIdx] : 1.0
             self.withState { self.latestCenterDepth = centerZ }
 
-            _ = await self.liveFusion.integrate(input, sampleStride: 3, frameBaseWeight: 1.0, preferGPU: true)
-            let snap = await self.liveFusion.extractIncrementalLiveSnapshot(minConfidenceWeight: 0.45)
+            _ = await self.liveFusion.integrate(input, sampleStride: 2, frameBaseWeight: 1.0, preferGPU: true)
+            let snap = await self.liveFusion.extractIncrementalLiveSnapshot(minConfidenceWeight: 0.35)
             self.withState { self.activeLiveChunks = snap.activeChunkCount }
             self.liveMetalView?.updateUnifiedMesh(snap)
         }

@@ -113,6 +113,7 @@ internal final class GlobalSurfaceNetsMesher {
                 for lx: Int32 in 0..<8 {
                     let gx = ox + lx, gy = oy + ly, gz = oz + lz
                     var vals = [Float](repeating: 1.0, count: 8)
+                    var validMask: UInt8 = 0
                     var valid = 0
                     var hasNeg = false
                     var hasPos = false
@@ -124,6 +125,7 @@ internal final class GlobalSurfaceNetsMesher {
                         guard let v = store.voxel(gx: gx + off.0, gy: gy + off.1, gz: gz + off.2),
                               v.weight >= minWeight else { continue }
                         vals[ci] = v.tsdf
+                        validMask |= (1 << UInt8(ci))
                         valid += 1
                         wSum += v.weight
                         if v.tsdf < 0 { hasNeg = true } else { hasPos = true }
@@ -131,13 +133,16 @@ internal final class GlobalSurfaceNetsMesher {
                         rgbSum += SIMD3<Float>(Float(rgb.x), Float(rgb.y), Float(rgb.z))
                         rgbCount += 1
                     }
-                    // Symmetric validity requirement (Review B3): >= 2 valid corners with sign change
-                    // guarantees every sign-changing edge has all 4 surrounding cell vertices present.
+                    // Symmetric validity requirement: >= 2 valid corners with sign change AND crossings
+                    // computed strictly on edges where BOTH corners are observed (prevents phantom shards).
                     guard valid >= 2 && hasNeg && hasPos else { continue }
 
                     var posSum = SIMD3<Float>.zero
                     var crossings = 0
                     for (e0, e1) in Self.cubeEdges {
+                        let bit0: UInt8 = 1 << UInt8(e0)
+                        let bit1: UInt8 = 1 << UInt8(e1)
+                        guard (validMask & bit0) != 0 && (validMask & bit1) != 0 else { continue }
                         let d0 = vals[e0], d1 = vals[e1]
                         if (d0 < 0 && d1 >= 0) || (d0 >= 0 && d1 < 0) {
                             let t = simd_clamp(d0 / (d0 - d1), 0.0, 1.0)

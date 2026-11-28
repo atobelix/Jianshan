@@ -301,10 +301,10 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
                         cameraTrajectory: trajectory,
                         activeCameraIndex: selectedIndices.last
                     ))
-                    let minW: Float = photoViews.count >= 5 ? max(1.8, Float(photoViews.count) * 0.12) : 0.8
+                    let minW: Float = photoViews.count >= 5 ? min(1.8, max(1.0, Float(photoViews.count) * 0.05)) : 0.6
                     var extracted = await fusion.extractFullTerrainMesh(minConfidenceWeight: minW)
                     if extracted.triangles.isEmpty {
-                        extracted = await fusion.extractFullTerrainMesh(minConfidenceWeight: 0.6)
+                        extracted = await fusion.extractFullTerrainMesh(minConfidenceWeight: 0.45)
                     }
                     await fusion.reset()
                     if !extracted.triangles.isEmpty {
