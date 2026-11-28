@@ -7,17 +7,25 @@ import simd
 import JianshanDomain
 
 /// Decoupled photorealistic texture baker (RFC v2.0 §5.4, Review R5):
-/// 1. **Level 1 — Uniform-Density Connected Chart UV Parameterization** (decoupled from camera views):
-///    Clusters normal-coherent triangles into contiguous charts, projects each chart onto its local
-///    metric tangent plane `(T, B)` (guaranteeing uniform world texels/meter), and shelf-packs with 4px gutter
-///    into a 4096x4096 (or 2048x2048) atlas — eliminating per-triangle jigsaw mosaic seams.
-/// 2. **Level 2 — Per-Texel View Baking with Z-Buffer Occlusion & Linear-Space Color Harmonization**:
-///    - Waechter MRF view selection (geometry dihedral + linear photometric seam cost)
-///    - Per-texel 3D back-interpolation + half-res Z-buffer visibility check (with secondary view fallback)
-///    - Dynamic object outlier rejection (median linear color consistency)
-///    - Exposure metadata pre-normalization + Accelerate LAPACK linear-space global gain equalization
-///    - 4px gutter dilation + standard OBJ/MTL companion UV output.
+/// 1. **Level 1 — Uniform-Density Connected Chart UV Parameterization** (zero-dependency Swift, decoupled from camera views):
+///    Clusters normal-coherent triangles into contiguous charts, verifies 2D signed-area orientation & non-overlap
+///    (auto-splitting flipped or self-overlapping sub-charts), projects each chart onto its local metric tangent plane
+///    `(T, B)` (guaranteeing uniform world texels/meter), and shelf-packs with 4px gutter into a 4096² / 2048² atlas.
+/// 2. **Level 2 — Per-Texel View Baking with Z-Buffer Occlusion, Dynamic Outlier Rejection & Linear-Space Harmonization**:
+///    - 512px EXIF-corrected thumbnail pass for low-RAM outlier rejection, photometric MRF, and color harmonization
+///    - Dynamic object outlier rejection (multi-view median linear-RGB consistency, ΔE > 0.22 rejection)
+///    - Waechter MRF view selection (geometry dihedral + linear-RGB photometric seam cost)
+///    - Per-texel 3D back-interpolation + half-res Z-buffer visibility check (with secondary view / 2× tolerance fallback)
+///    - Strict `writtenMask` interior protection + 4px gutter dilation + exposure metadata pre-normalization & LAPACK gain solve.
 public enum DecoupledTextureBaker {
+    // Documented chart & baking constants (RFC v2.0 §5.4)
+    private static let maxChartTriangles = 800
+    private static let chartNormalCosThreshold: Float = 0.70
+    private static let gutterPixels: Float = 4.0
+    private static let thumbnailMaxPixelSize = 512
+    private static let outlierDeltaEThreshold: Float = 0.22
+    private static let exposureGainRange: ClosedRange<Float> = 0.75...1.32
+
     public struct BakedResult: Sendable {
         public let textureURL: URL
         public let uvURL: URL
@@ -57,6 +65,12 @@ public enum DecoupledTextureBaker {
         let rgba: [UInt8]
     }
 
+    private struct SecondaryTexelJob {
+        let px: Int
+        let py: Int
+        let worldP: SIMD3<Float>
+    }
+
     public static func bake(
         mesh: TerrainMesh,
         keyframes: [KeyframeMeta],
@@ -88,7 +102,7 @@ public enum DecoupledTextureBaker {
             )
             var expGain: Float = 1.0
             if let med = medianExp, let dur = kf.exposureDuration, dur > 1e-5 {
-                expGain = simd_clamp(Float(med / dur), 0.70, 1.45)
+                expGain = simd_clamp(Float(med / dur), exposureGainRange.lowerBound, exposureGainRange.upperBound)
             }
             views.append(CameraView(
                 index: idx, imageURL: url, camPos: camPos, worldToCam: w2c, intrinsics: intr,
@@ -128,7 +142,7 @@ public enum DecoupledTextureBaker {
             triNeighbors[list[1]].append(list[0])
         }
 
-        // 2. LEVEL 1 (DECOUPLED): Build normal-coherent connected charts with uniform world texel density
+        // 2. LEVEL 1 (DECOUPLED): Normal-coherent charts with 2D flip/overlap auto-splitting & uniform texel density
         let effectiveAtlas = triCount < 4000 ? min(atlasSize, 2048) : atlasSize
         let (uvBuffer, atlasTris, chartCount) = buildUniformDensityChartUVs(
             verts: verts,
@@ -138,7 +152,14 @@ public enum DecoupledTextureBaker {
             atlasSize: effectiveAtlas
         )
 
-        // 3. LEVEL 2: Per-triangle visibility-aware scoring + Potts MRF smoothing
+        // Decode 512px EXIF-corrected thumbnails once for low-RAM outlier rejection, photometric MRF & harmonization
+        var thumbs: [DecodedImage?] = views.map { view in
+            autoreleasepool {
+                decodeThumbnailRGBA(url: view.imageURL, maxPixelSize: thumbnailMaxPixelSize)
+            }
+        }
+
+        // 3. LEVEL 2: Per-triangle visibility scoring + dynamic object linear-color outlier rejection
         var triCandidates = [[(viewIdx: Int, score: Float)]](repeating: [], count: triCount)
         var assignedView = [Int](repeating: -1, count: triCount)
 
@@ -159,7 +180,6 @@ public enum DecoupledTextureBaker {
                 let dist = max(0.22, simd_length(toCam))
                 let cosAngle = abs(simd_dot(normal, toCam / dist))
                 guard cosAngle > 0.18 else { continue }
-                // Z-buffer visibility check on centroid
                 guard view.zBuffer.isVisible(worldPoint: center, cosIncidence: cosAngle, relaxationMultiplier: 1.3) else { continue }
 
                 let areaPx = abs((p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y)) * 0.5
@@ -169,6 +189,40 @@ public enum DecoupledTextureBaker {
                 let score = (cosAngle * cosAngle * sqrt(max(1.0, areaPx)) * pow(view.sharpness, 0.35)) / (1.0 + 0.35 * rEdge)
                 cands.append((vi, score))
             }
+
+            // Dynamic object linear-color outlier rejection (RFC §5.4.2):
+            // Compare linear RGB across >= 3 visible views against per-channel median and reject ΔE > 0.22
+            if cands.count >= 3 {
+                var sampledColors: [(candIdx: Int, linRGB: SIMD3<Float>)] = []
+                sampledColors.reserveCapacity(cands.count)
+                for (ci, cand) in cands.enumerated() {
+                    if let lin = sampleThumbnailLinearRGB(worldPoint: center, view: views[cand.viewIdx], thumb: thumbs[cand.viewIdx]) {
+                        sampledColors.append((ci, lin))
+                    }
+                }
+                if sampledColors.count >= 3 {
+                    let medR = medianOf(sampledColors.map { $0.linRGB.x })
+                    let medG = medianOf(sampledColors.map { $0.linRGB.y })
+                    let medB = medianOf(sampledColors.map { $0.linRGB.z })
+                    let medRGB = SIMD3<Float>(medR, medG, medB)
+
+                    var filtered: [(viewIdx: Int, score: Float)] = []
+                    var closestIdx = sampledColors[0].candIdx
+                    var closestDist = Float.greatestFiniteMagnitude
+                    for item in sampledColors {
+                        let d = simd_length(item.linRGB - medRGB)
+                        if d < closestDist {
+                            closestDist = d
+                            closestIdx = item.candIdx
+                        }
+                        if d <= outlierDeltaEThreshold {
+                            filtered.append(cands[item.candIdx])
+                        }
+                    }
+                    cands = filtered.isEmpty ? [cands[closestIdx]] : filtered
+                }
+            }
+
             if !cands.isEmpty {
                 cands.sort { $0.score > $1.score }
                 if cands.count > 4 { cands = Array(cands.prefix(4)) }
@@ -178,7 +232,7 @@ public enum DecoupledTextureBaker {
             }
         }
 
-        // Potts MRF spatial view coherence (dihedral-weighted smoothness pushes seams to creases)
+        // Waechter Potts MRF spatial view coherence (geometry dihedral + linear-RGB photometric seam cost)
         var nextAssigned = assignedView
         for _ in 0..<8 {
             for ti in 0..<triCount {
@@ -187,16 +241,27 @@ public enum DecoupledTextureBaker {
                 let nbs = triNeighbors[ti]
                 guard !nbs.isEmpty else { continue }
                 var bestV = assignedView[ti]
-                var bestObj: Float = -1.0
+                var bestObj: Float = -Float.greatestFiniteMagnitude
                 for cand in cands {
-                    var agreeWeight: Float = 0
+                    var seamCost: Float = 0
                     var totalWeight: Float = 0
                     for nb in nbs {
+                        let nbView = assignedView[nb]
                         let coplanarBoost: Float = simd_dot(triNormals[ti], triNormals[nb]) > 0.90 ? 2.0 : 1.0
                         totalWeight += coplanarBoost
-                        if assignedView[nb] == cand.viewIdx { agreeWeight += coplanarBoost }
+                        if nbView >= 0 && nbView != cand.viewIdx {
+                            // Linear-RGB photometric seam discrepancy at shared edge midpoint
+                            let mid = 0.5 * (triCenters[ti] + triCenters[nb])
+                            var photoPenalty: Float = 1.0
+                            if let cA = sampleThumbnailLinearRGB(worldPoint: mid, view: views[cand.viewIdx], thumb: thumbs[cand.viewIdx]),
+                               let cB = sampleThumbnailLinearRGB(worldPoint: mid, view: views[nbView], thumb: thumbs[nbView]) {
+                                let deltaE = min(simd_length(cA - cB), 0.5)
+                                photoPenalty = 1.0 + 3.0 * deltaE
+                            }
+                            seamCost += coplanarBoost * photoPenalty
+                        }
                     }
-                    let obj = cand.score + 1.25 * (agreeWeight / max(totalWeight, 1.0))
+                    let obj = cand.score - 0.95 * (seamCost / max(totalWeight, 1.0))
                     if obj > bestObj {
                         bestObj = obj
                         bestV = cand.viewIdx
@@ -207,17 +272,19 @@ public enum DecoupledTextureBaker {
             assignedView = nextAssigned
         }
 
-        // 4. Solve linear-space per-view global RGB gain equalization across seam edges (Review R5)
+        // 4. Solve linear-space per-view global RGB gain equalization using the 512px thumbnails
         let viewLinearGains = solveLinearColorHarmonization(
             views: views,
-            verts: verts,
+            thumbs: thumbs,
             triangles: mesh.triangles,
             triCenters: triCenters,
             triNeighbors: triNeighbors,
             assignedView: assignedView
         )
+        // Release thumbnail cache before full-res rasterization to keep peak RAM strictly bounded
+        thumbs.removeAll(keepingCapacity: false)
 
-        // 5. Bucket triangles by assigned view and rasterize into 4096^2 / 2048^2 atlas (1 photo in RAM at a time)
+        // 5. Bucket triangles by assigned view and rasterize into atlas (strictly 1 full-res photo in RAM at a time)
         var buckets = [[Int]](repeating: [], count: views.count)
         var fallbackTris: [Int] = []
         for ti in 0..<triCount {
@@ -227,8 +294,10 @@ public enum DecoupledTextureBaker {
 
         var atlas = [UInt8](repeating: 0, count: effectiveAtlas * effectiveAtlas * 4)
         var writtenMask = [Bool](repeating: false, count: effectiveAtlas * effectiveAtlas)
+        var secondaryJobs = [[SecondaryTexelJob]](repeating: [], count: views.count)
         var texturedCount = 0
 
+        // Pass 5a: Primary view rasterization with per-texel Z-buffer occlusion check
         for vi in views.indices {
             let assigned = buckets[vi]
             guard !assigned.isEmpty else { continue }
@@ -251,15 +320,44 @@ public enum DecoupledTextureBaker {
                         p0: p0, p1: p1, p2: p2,
                         v0: v0, v1: v1, v2: v2,
                         normal: triNormals[ti],
-                        view: view,
+                        primaryView: view,
+                        allViews: views,
+                        candidateViews: triCandidates[ti],
                         image: decoded,
                         scaleX: scaleX, scaleY: scaleY,
                         linearGain: gainRGB,
                         atlas: &atlas,
                         writtenMask: &writtenMask,
+                        secondaryJobs: &secondaryJobs,
                         atlasSize: effectiveAtlas
                     )
                     texturedCount += 1
+                }
+            }
+        }
+
+        // Pass 5b: Secondary view fallback for per-texel occluded pixels (1 full-res photo in RAM at a time)
+        for vi in views.indices {
+            let jobs = secondaryJobs[vi]
+            guard !jobs.isEmpty else { continue }
+            let view = views[vi]
+            let gainRGB = viewLinearGains[vi] * view.exposureGain
+
+            autoreleasepool {
+                guard let decoded = decodeRGBA(url: view.imageURL) else { return }
+                let scaleX = Float(decoded.width) / view.imgW
+                let scaleY = Float(decoded.height) / view.imgH
+                for job in jobs {
+                    let pixIdx = job.py * effectiveAtlas + job.px
+                    guard !writtenMask[pixIdx] else { continue }
+                    guard let uvPx = projectPoint(job.worldP, view: view) else { continue }
+                    let (sr, sg, sb) = sampleBilinear(image: decoded, x: uvPx.x * scaleX, y: uvPx.y * scaleY)
+                    let outIdx = pixIdx * 4
+                    atlas[outIdx] = linearToSRGB(sRGBToLinear(sr) * gainRGB.x)
+                    atlas[outIdx + 1] = linearToSRGB(sRGBToLinear(sg) * gainRGB.y)
+                    atlas[outIdx + 2] = linearToSRGB(sRGBToLinear(sb) * gainRGB.z)
+                    atlas[outIdx + 3] = 255
+                    writtenMask[pixIdx] = true
                 }
             }
         }
@@ -284,7 +382,7 @@ public enum DecoupledTextureBaker {
         }
 
         // 4px Gutter Dilation to eliminate mipmap / bilinear seam bleeding
-        dilateGutter(atlas: &atlas, writtenMask: &writtenMask, size: effectiveAtlas, passes: 4)
+        dilateGutter(atlas: &atlas, writtenMask: &writtenMask, size: effectiveAtlas, passes: Int(gutterPixels))
 
         guard writePNG(rgba: atlas, size: effectiveAtlas, to: outputTextureURL) else { return nil }
         let uvData = uvBuffer.withUnsafeBufferPointer { Data(buffer: $0) }
@@ -301,7 +399,7 @@ public enum DecoupledTextureBaker {
         )
     }
 
-    // MARK: - Level 1: Uniform-Density Connected Chart UV Parameterization
+    // MARK: - Level 1: Uniform-Density Connected Chart UV Parameterization with Flip/Overlap Auto-Split
 
     private static func buildUniformDensityChartUVs(
         verts: [SIMD3<Float>],
@@ -312,7 +410,7 @@ public enum DecoupledTextureBaker {
     ) -> (uvBuffer: [Float], atlasTris: [(SIMD2<Float>, SIMD2<Float>, SIMD2<Float>)], chartCount: Int) {
         let triCount = triangles.count
         var visited = [Bool](repeating: false, count: triCount)
-        var charts: [Chart] = []
+        var rawCharts: [Chart] = []
 
         for start in 0..<triCount where !visited[start] {
             visited[start] = true
@@ -327,44 +425,34 @@ public enum DecoupledTextureBaker {
                 members.append(curr)
                 let avgN = simd_normalize(normalSum)
                 for nb in triNeighbors[curr] where !visited[nb] {
-                    if simd_dot(triNormals[nb], avgN) >= 0.65 && members.count < 800 {
+                    if simd_dot(triNormals[nb], avgN) >= chartNormalCosThreshold && members.count < maxChartTriangles {
                         visited[nb] = true
                         normalSum += triNormals[nb]
                         queue.append(nb)
                     }
                 }
             }
+            rawCharts.append(makeChart(members: members, verts: verts, triangles: triangles, triNormals: triNormals))
+        }
 
-            let avgN = simd_length(normalSum) > 1e-6 ? simd_normalize(normalSum) : SIMD3<Float>(0, 1, 0)
-            let ref = abs(avgN.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
-            let tU = simd_normalize(simd_cross(ref, avgN))
-            let tV = simd_normalize(simd_cross(avgN, tU))
-
-            var minU = Float.greatestFiniteMagnitude, maxU = -Float.greatestFiniteMagnitude
-            var minV = Float.greatestFiniteMagnitude, maxV = -Float.greatestFiniteMagnitude
-            for ti in members {
-                let t = triangles[ti]
-                for vi in [t.0, t.1, t.2] where vi < verts.count {
-                    let u = simd_dot(verts[vi], tU)
-                    let v = simd_dot(verts[vi], tV)
-                    minU = min(minU, u); maxU = max(maxU, u)
-                    minV = min(minV, v); maxV = max(maxV, v)
-                }
-            }
-            charts.append(Chart(
-                triangles: members, avgNormal: avgN, tangentU: tU, tangentV: tV,
-                minU: minU, maxU: max(maxU, minU + 1e-4), minV: minV, maxV: max(maxV, minV + 1e-4)
-            ))
+        // Verify 2D signed-area orientation and non-overlap; auto-split any flipped or self-overlapping charts
+        var charts: [Chart] = []
+        charts.reserveCapacity(rawCharts.count)
+        for chart in rawCharts {
+            let validated = splitFlippedOrOverlappingChart(
+                chart, verts: verts, triangles: triangles, triNormals: triNormals, depth: 0
+            )
+            charts.append(contentsOf: validated)
         }
 
         // Sort charts by bounding height descending for efficient shelf packing
         charts.sort { ($0.maxV - $0.minV) > ($1.maxV - $1.minV) }
 
         // Binary search uniform world texels-per-meter scale so all charts fit cleanly with 4px gutter
-        let pad: Float = 4.0
+        let pad = gutterPixels
         let totalWorldArea = charts.reduce(Float(0)) { $0 + ($1.maxU - $1.minU) * ($1.maxV - $1.minV) }
         var hiScale = sqrt((Float(atlasSize * atlasSize) * 0.85) / max(totalWorldArea, 1e-4))
-        var loScale: Float = 20.0
+        var loScale: Float = 10.0
         var bestPlacements: [(x: Float, y: Float)] = Array(repeating: (0, 0), count: charts.count)
         var bestScale = loScale
 
@@ -399,9 +487,16 @@ public enum DecoupledTextureBaker {
                 hiScale = mid
             }
         }
-        if bestScale == loScale, let fallback = tryPack(scale: max(2.0, loScale * 0.5)) {
-            bestScale = max(2.0, loScale * 0.5)
-            bestPlacements = fallback
+        if bestScale == loScale {
+            var fallbackScale = loScale
+            while fallbackScale > 1.0 {
+                fallbackScale *= 0.5
+                if let placed = tryPack(scale: fallbackScale) {
+                    bestScale = fallbackScale
+                    bestPlacements = placed
+                    break
+                }
+            }
         }
 
         var uvBuffer = [Float](repeating: 0, count: triCount * 6)
@@ -432,11 +527,183 @@ public enum DecoupledTextureBaker {
         return (uvBuffer, atlasTris, charts.count)
     }
 
-    // MARK: - Linear-Space Global Color Harmonization (Accelerate LAPACK sposv_)
+    private static func makeChart(
+        members: [Int],
+        verts: [SIMD3<Float>],
+        triangles: [(Int, Int, Int)],
+        triNormals: [SIMD3<Float>]
+    ) -> Chart {
+        var normalSum = SIMD3<Float>.zero
+        for ti in members { normalSum += triNormals[ti] }
+        let avgN = simd_length(normalSum) > 1e-6 ? simd_normalize(normalSum) : SIMD3<Float>(0, 1, 0)
+        let ref = abs(avgN.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
+        let tU = simd_normalize(simd_cross(ref, avgN))
+        let tV = simd_normalize(simd_cross(avgN, tU))
+
+        var minU = Float.greatestFiniteMagnitude, maxU = -Float.greatestFiniteMagnitude
+        var minV = Float.greatestFiniteMagnitude, maxV = -Float.greatestFiniteMagnitude
+        for ti in members {
+            let t = triangles[ti]
+            for vi in [t.0, t.1, t.2] where vi < verts.count {
+                let u = simd_dot(verts[vi], tU)
+                let v = simd_dot(verts[vi], tV)
+                minU = min(minU, u); maxU = max(maxU, u)
+                minV = min(minV, v); maxV = max(maxV, v)
+            }
+        }
+        return Chart(
+            triangles: members, avgNormal: avgN, tangentU: tU, tangentV: tV,
+            minU: minU, maxU: max(maxU, minU + 1e-4), minV: minV, maxV: max(maxV, minV + 1e-4)
+        )
+    }
+
+    /// Detects flipped 2D signed-area triangles or 2D self-overlaps inside a chart and splits into clean sub-charts.
+    private static func splitFlippedOrOverlappingChart(
+        _ chart: Chart,
+        verts: [SIMD3<Float>],
+        triangles: [(Int, Int, Int)],
+        triNormals: [SIMD3<Float>],
+        depth: Int
+    ) -> [Chart] {
+        guard chart.triangles.count > 1 else { return [chart] }
+
+        // Step A: Peel off any triangles whose 2D projection has non-positive signed area (flipped)
+        var positive: [Int] = []
+        var flipped: [Int] = []
+        positive.reserveCapacity(chart.triangles.count)
+        for ti in chart.triangles {
+            let t = triangles[ti]
+            guard t.0 < verts.count, t.1 < verts.count, t.2 < verts.count else { continue }
+            let p0 = SIMD2<Float>(simd_dot(verts[t.0], chart.tangentU), simd_dot(verts[t.0], chart.tangentV))
+            let p1 = SIMD2<Float>(simd_dot(verts[t.1], chart.tangentU), simd_dot(verts[t.1], chart.tangentV))
+            let p2 = SIMD2<Float>(simd_dot(verts[t.2], chart.tangentU), simd_dot(verts[t.2], chart.tangentV))
+            let signedArea2 = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y)
+            if signedArea2 > 1e-9 {
+                positive.append(ti)
+            } else {
+                flipped.append(ti)
+            }
+        }
+
+        if !flipped.isEmpty && !positive.isEmpty && depth < 5 {
+            let cPos = makeChart(members: positive, verts: verts, triangles: triangles, triNormals: triNormals)
+            let cFlip = makeChart(members: flipped, verts: verts, triangles: triangles, triNormals: triNormals)
+            return splitFlippedOrOverlappingChart(cPos, verts: verts, triangles: triangles, triNormals: triNormals, depth: depth + 1)
+                + splitFlippedOrOverlappingChart(cFlip, verts: verts, triangles: triangles, triNormals: triNormals, depth: depth + 1)
+        }
+
+        // Step B: Fast 2D grid-bucketed self-overlap detection among non-adjacent triangles
+        guard depth < 4 else { return [chart] }
+        let hasOverlap = chartHas2DSelfOverlap(chart, verts: verts, triangles: triangles)
+        guard hasOverlap else { return [chart] }
+
+        // Split chart along its longer 2D UV axis into two clean sub-charts
+        let splitByU = (chart.maxU - chart.minU) >= (chart.maxV - chart.minV)
+        let midVal = splitByU ? 0.5 * (chart.minU + chart.maxU) : 0.5 * (chart.minV + chart.maxV)
+        var left: [Int] = []
+        var right: [Int] = []
+        for ti in chart.triangles {
+            let t = triangles[ti]
+            guard t.0 < verts.count, t.1 < verts.count, t.2 < verts.count else { continue }
+            let c3 = (verts[t.0] + verts[t.1] + verts[t.2]) / 3.0
+            let coord = splitByU ? simd_dot(c3, chart.tangentU) : simd_dot(c3, chart.tangentV)
+            if coord <= midVal { left.append(ti) } else { right.append(ti) }
+        }
+        guard !left.isEmpty && !right.isEmpty else { return [chart] }
+        let cL = makeChart(members: left, verts: verts, triangles: triangles, triNormals: triNormals)
+        let cR = makeChart(members: right, verts: verts, triangles: triangles, triNormals: triNormals)
+        return splitFlippedOrOverlappingChart(cL, verts: verts, triangles: triangles, triNormals: triNormals, depth: depth + 1)
+            + splitFlippedOrOverlappingChart(cR, verts: verts, triangles: triangles, triNormals: triNormals, depth: depth + 1)
+    }
+
+    private static func chartHas2DSelfOverlap(
+        _ chart: Chart,
+        verts: [SIMD3<Float>],
+        triangles: [(Int, Int, Int)]
+    ) -> Bool {
+        let count = chart.triangles.count
+        guard count > 1 else { return false }
+
+        struct Tri2D {
+            let v0: Int; let v1: Int; let v2: Int
+            let p0: SIMD2<Float>; let p1: SIMD2<Float>; let p2: SIMD2<Float>
+            let minX: Float; let maxX: Float; let minY: Float; let maxY: Float
+        }
+
+        let spanU = max(chart.maxU - chart.minU, 1e-4)
+        let spanV = max(chart.maxV - chart.minV, 1e-4)
+        let gridN = 8
+        var buckets = [[Int]](repeating: [], count: gridN * gridN)
+        var tris2D: [Tri2D] = []
+        tris2D.reserveCapacity(count)
+
+        for (idx, ti) in chart.triangles.enumerated() {
+            let t = triangles[ti]
+            guard t.0 < verts.count, t.1 < verts.count, t.2 < verts.count else { continue }
+            let p0 = SIMD2<Float>(simd_dot(verts[t.0], chart.tangentU), simd_dot(verts[t.0], chart.tangentV))
+            let p1 = SIMD2<Float>(simd_dot(verts[t.1], chart.tangentU), simd_dot(verts[t.1], chart.tangentV))
+            let p2 = SIMD2<Float>(simd_dot(verts[t.2], chart.tangentU), simd_dot(verts[t.2], chart.tangentV))
+            let minX = min(p0.x, min(p1.x, p2.x)), maxX = max(p0.x, max(p1.x, p2.x))
+            let minY = min(p0.y, min(p1.y, p2.y)), maxY = max(p0.y, max(p1.y, p2.y))
+            tris2D.append(Tri2D(v0: t.0, v1: t.1, v2: t.2, p0: p0, p1: p1, p2: p2, minX: minX, maxX: maxX, minY: minY, maxY: maxY))
+
+            let gx0 = max(0, min(gridN - 1, Int(((minX - chart.minU) / spanU) * Float(gridN))))
+            let gx1 = max(0, min(gridN - 1, Int(((maxX - chart.minU) / spanU) * Float(gridN))))
+            let gy0 = max(0, min(gridN - 1, Int(((minY - chart.minV) / spanV) * Float(gridN))))
+            let gy1 = max(0, min(gridN - 1, Int(((maxY - chart.minV) / spanV) * Float(gridN))))
+            for gy in gy0...gy1 {
+                for gx in gx0...gx1 {
+                    buckets[gy * gridN + gx].append(idx)
+                }
+            }
+        }
+
+        for bucket in buckets where bucket.count > 1 {
+            let limit = min(bucket.count, 32)
+            for a in 0..<limit {
+                let ta = tris2D[bucket[a]]
+                for b in (a + 1)..<limit {
+                    let tb = tris2D[bucket[b]]
+                    // Skip triangles sharing any vertex (adjacent)
+                    if ta.v0 == tb.v0 || ta.v0 == tb.v1 || ta.v0 == tb.v2 ||
+                       ta.v1 == tb.v0 || ta.v1 == tb.v1 || ta.v1 == tb.v2 ||
+                       ta.v2 == tb.v0 || ta.v2 == tb.v1 || ta.v2 == tb.v2 {
+                        continue
+                    }
+                    // AABB quick reject
+                    if ta.maxX <= tb.minX || tb.maxX <= ta.minX || ta.maxY <= tb.minY || tb.maxY <= ta.minY {
+                        continue
+                    }
+                    // Check centroid containment strictly inside opposite triangle
+                    let cA = (ta.p0 + ta.p1 + ta.p2) / 3.0
+                    let cB = (tb.p0 + tb.p1 + tb.p2) / 3.0
+                    if pointStrictlyInTriangle2D(cA, tb.p0, tb.p1, tb.p2) ||
+                       pointStrictlyInTriangle2D(cB, ta.p0, ta.p1, ta.p2) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    @inline(__always)
+    private static func pointStrictlyInTriangle2D(
+        _ p: SIMD2<Float>,
+        _ a: SIMD2<Float>, _ b: SIMD2<Float>, _ c: SIMD2<Float>
+    ) -> Bool {
+        let d1 = (p.x - b.x) * (a.y - b.y) - (a.x - b.x) * (p.y - b.y)
+        let d2 = (p.x - c.x) * (b.y - c.y) - (b.x - c.x) * (p.y - c.y)
+        let d3 = (p.x - a.x) * (c.y - a.y) - (c.x - a.x) * (p.y - a.y)
+        let eps: Float = 1e-6
+        return (d1 > eps && d2 > eps && d3 > eps) || (d1 < -eps && d2 < -eps && d3 < -eps)
+    }
+
+    // MARK: - Linear-Space Global Color Harmonization (Accelerate LAPACK sposv_, 512px thumbnails)
 
     private static func solveLinearColorHarmonization(
         views: [CameraView],
-        verts: [SIMD3<Float>],
+        thumbs: [DecodedImage?],
         triangles: [(Int, Int, Int)],
         triCenters: [SIMD3<Float>],
         triNeighbors: [[Int]],
@@ -446,7 +713,6 @@ public enum DecoupledTextureBaker {
         let identity = [SIMD3<Float>](repeating: SIMD3<Float>(1, 1, 1), count: kCount)
         guard kCount >= 2 && kCount <= 96 else { return identity }
 
-        // Collect seam pairs (ti, nb) where assignedView differs
         var seamSamples: [(vi: Int, vj: Int, pos: SIMD3<Float>)] = []
         for ti in triangles.indices {
             let vi = assignedView[ti]
@@ -461,23 +727,12 @@ public enum DecoupledTextureBaker {
         let strideStep = max(1, seamSamples.count / 400)
         let sampled = stride(from: 0, to: seamSamples.count, by: strideStep).map { seamSamples[$0] }
 
-        // Gather mean linear RGB per view on seam points (decode thumbnails/images lazily one by one)
-        var viewColors = [Int: [Int: SIMD3<Float>]]() // sampleIdx -> [viewIdx: linearRGB]
-        for vi in views.indices {
-            let relevant = sampled.enumerated().filter { $0.element.vi == vi || $0.element.vj == vi }
-            guard !relevant.isEmpty else { continue }
-            let view = views[vi]
-            autoreleasepool {
-                guard let img = decodeRGBA(url: view.imageURL) else { return }
-                let sx = Float(img.width) / view.imgW
-                let sy = Float(img.height) / view.imgH
-                for (sIdx, item) in relevant {
-                    guard let uv = projectPoint(item.pos, view: view) else { continue }
-                    let (r, g, b) = sampleBilinear(image: img, x: uv.x * sx, y: uv.y * sy)
-                    let lin = SIMD3<Float>(sRGBToLinear(r), sRGBToLinear(g), sRGBToLinear(b)) * view.exposureGain
-                    viewColors[sIdx, default: [:]][vi] = lin
-                }
-            }
+        // Flat array of seam color pairs sampled from already-decoded 512px thumbnails
+        var seamColors = [(cI: SIMD3<Float>?, cJ: SIMD3<Float>?)](repeating: (nil, nil), count: sampled.count)
+        for (sIdx, item) in sampled.enumerated() {
+            let cI = sampleThumbnailLinearRGB(worldPoint: item.pos, view: views[item.vi], thumb: thumbs[item.vi])
+            let cJ = sampleThumbnailLinearRGB(worldPoint: item.pos, view: views[item.vj], thumb: thumbs[item.vj])
+            seamColors[sIdx] = (cI, cJ)
         }
 
         // Solve 3 independent K x K SPD normal equations (R, G, B) for linear gains g_k
@@ -491,8 +746,8 @@ public enum DecoupledTextureBaker {
                 rhs[k] = priorLambda // prior: g_k == 1.0
             }
             for (sIdx, item) in sampled.enumerated() {
-                guard let cI = viewColors[sIdx]?[item.vi]?[ch],
-                      let cJ = viewColors[sIdx]?[item.vj]?[ch],
+                guard let cI = seamColors[sIdx].cI?[ch],
+                      let cJ = seamColors[sIdx].cJ?[ch],
                       cI > 0.02 && cJ > 0.02 else { continue }
                 let i = item.vi, j = item.vj
                 hMat[i * kCount + i] += cI * cI
@@ -509,25 +764,28 @@ public enum DecoupledTextureBaker {
             sposv_(&uplo, &n, &nrhs, &hMat, &lda, &rhs, &ldb, &info)
             if info == 0 {
                 for k in 0..<kCount where rhs[k].isFinite {
-                    outGains[k][ch] = simd_clamp(rhs[k], 0.75, 1.32)
+                    outGains[k][ch] = simd_clamp(rhs[k], exposureGainRange.lowerBound, exposureGainRange.upperBound)
                 }
             }
         }
         return outGains
     }
 
-    // MARK: - Per-Texel Linear Rasterization & Gutter Dilation
+    // MARK: - Per-Texel Linear Rasterization (with Per-Texel Z-Buffer Occlusion & Strict writtenMask)
 
     private static func rasterizeTexelsLinear(
         p0: SIMD2<Float>, p1: SIMD2<Float>, p2: SIMD2<Float>,
         v0: SIMD3<Float>, v1: SIMD3<Float>, v2: SIMD3<Float>,
         normal: SIMD3<Float>,
-        view: CameraView,
+        primaryView: CameraView,
+        allViews: [CameraView],
+        candidateViews: [(viewIdx: Int, score: Float)],
         image: DecodedImage,
         scaleX: Float, scaleY: Float,
         linearGain: SIMD3<Float>,
         atlas: inout [UInt8],
         writtenMask: inout [Bool],
+        secondaryJobs: inout [[SecondaryTexelJob]],
         atlasSize: Int
     ) {
         let minX = max(0, Int(floor(min(p0.x, min(p1.x, p2.x)))))
@@ -542,28 +800,56 @@ public enum DecoupledTextureBaker {
         for py in minY...maxY {
             let fy = Float(py) + 0.5
             for px in minX...maxX {
+                let pixIdx = py * atlasSize + px
+                guard !writtenMask[pixIdx] else { continue }
+
                 let fx = Float(px) + 0.5
                 var w0 = ((p1.y - p2.y) * (fx - p2.x) + (p2.x - p1.x) * (fy - p2.y)) * invD
                 var w1 = ((p2.y - p0.y) * (fx - p2.x) + (p0.x - p2.x) * (fy - p2.y)) * invD
                 var w2 = 1.0 - w0 - w1
-                guard w0 >= -0.05 && w1 >= -0.05 && w2 >= -0.05 else { continue }
+                // Strict interior only (rely on 4px dilateGutter for seams; never overwrite neighbor charts)
+                guard w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4 else { continue }
                 w0 = max(0, w0); w1 = max(0, w1); w2 = max(0, w2)
                 let sum = w0 + w1 + w2
                 guard sum > 1e-6 else { continue }
                 w0 /= sum; w1 /= sum; w2 /= sum
 
                 let worldP = v0 * w0 + v1 * w1 + v2 * w2
-                guard let uvPx = projectPoint(worldP, view: view) else { continue }
-                let (sr, sg, sb) = sampleBilinear(image: image, x: uvPx.x * scaleX, y: uvPx.y * scaleY)
-                let linR = sRGBToLinear(sr) * linearGain.x
-                let linG = sRGBToLinear(sg) * linearGain.y
-                let linB = sRGBToLinear(sb) * linearGain.z
+                let toCam = primaryView.camPos - worldP
+                let dist = max(0.15, simd_length(toCam))
+                let cosInc = abs(simd_dot(normal, toCam / dist))
 
-                let pixIdx = py * atlasSize + px
+                // Per-texel Z-buffer occlusion check (RFC §5.4.2)
+                let visiblePrimary = primaryView.zBuffer.isVisible(
+                    worldPoint: worldP, cosIncidence: cosInc, relaxationMultiplier: 1.0
+                )
+                if !visiblePrimary {
+                    // Try secondary candidate view that sees this texel cleanly
+                    var routedToSecondary = false
+                    for cand in candidateViews where cand.viewIdx != primaryView.index {
+                        let secView = allViews[cand.viewIdx]
+                        let secToCam = secView.camPos - worldP
+                        let secCos = abs(simd_dot(normal, secToCam / max(0.15, simd_length(secToCam))))
+                        if secCos > 0.18,
+                           secView.zBuffer.isVisible(worldPoint: worldP, cosIncidence: secCos, relaxationMultiplier: 1.2) {
+                            secondaryJobs[cand.viewIdx].append(SecondaryTexelJob(px: px, py: py, worldP: worldP))
+                            routedToSecondary = true
+                            break
+                        }
+                    }
+                    if routedToSecondary { continue }
+                    // Last resort: 2x relaxed tolerance on primary view; if still occluded, skip to prevent ghosting
+                    guard primaryView.zBuffer.isVisible(
+                        worldPoint: worldP, cosIncidence: cosInc, relaxationMultiplier: 2.0
+                    ) else { continue }
+                }
+
+                guard let uvPx = projectPoint(worldP, view: primaryView) else { continue }
+                let (sr, sg, sb) = sampleBilinear(image: image, x: uvPx.x * scaleX, y: uvPx.y * scaleY)
                 let outIdx = pixIdx * 4
-                atlas[outIdx] = linearToSRGB(linR)
-                atlas[outIdx + 1] = linearToSRGB(linG)
-                atlas[outIdx + 2] = linearToSRGB(linB)
+                atlas[outIdx] = linearToSRGB(sRGBToLinear(sr) * linearGain.x)
+                atlas[outIdx + 1] = linearToSRGB(sRGBToLinear(sg) * linearGain.y)
+                atlas[outIdx + 2] = linearToSRGB(sRGBToLinear(sb) * linearGain.z)
                 atlas[outIdx + 3] = 255
                 writtenMask[pixIdx] = true
             }
@@ -625,6 +911,28 @@ public enum DecoupledTextureBaker {
         }
     }
 
+    // MARK: - Helpers (Thumbnails, EXIF Orientation, Linear Color, Projection)
+
+    @inline(__always)
+    private static func sampleThumbnailLinearRGB(
+        worldPoint: SIMD3<Float>,
+        view: CameraView,
+        thumb: DecodedImage?
+    ) -> SIMD3<Float>? {
+        guard let img = thumb, let uv = projectPoint(worldPoint, view: view) else { return nil }
+        let sx = Float(img.width) / view.imgW
+        let sy = Float(img.height) / view.imgH
+        let (r, g, b) = sampleBilinear(image: img, x: uv.x * sx, y: uv.y * sy)
+        return SIMD3<Float>(sRGBToLinear(r), sRGBToLinear(g), sRGBToLinear(b)) * view.exposureGain
+    }
+
+    @inline(__always)
+    private static func medianOf(_ values: [Float]) -> Float {
+        let s = values.sorted()
+        let mid = s.count / 2
+        return s.count % 2 == 0 ? 0.5 * (s[mid - 1] + s[mid]) : s[mid]
+    }
+
     @inline(__always)
     private static func sRGBToLinear(_ byte: UInt8) -> Float {
         let c = Float(byte) / 255.0
@@ -670,12 +978,47 @@ public enum DecoupledTextureBaker {
               let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
               let w = props[kCGImagePropertyPixelWidth] as? Int,
               let h = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let orientation = (props[kCGImagePropertyOrientation] as? UInt32) ?? 1
+        // EXIF orientations 5..8 rotate 90° / 270°
+        if orientation >= 5 && orientation <= 8 {
+            return (h, w)
+        }
         return (w, h)
     }
 
+    private static func decodeThumbnailRGBA(url: URL, maxPixelSize: Int) -> DecodedImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return rasterizeCGImage(cg)
+    }
+
     private static func decodeRGBA(url: URL) -> DecodedImage? {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        let orientation = (props?[kCGImagePropertyOrientation] as? UInt32) ?? 1
+        let cg: CGImage?
+        if orientation > 1,
+           let w = props?[kCGImagePropertyPixelWidth] as? Int,
+           let h = props?[kCGImagePropertyPixelHeight] as? Int {
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(w, h)
+            ]
+            cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+        } else {
+            cg = CGImageSourceCreateImageAtIndex(src, 0, nil)
+        }
+        guard let image = cg else { return nil }
+        return rasterizeCGImage(image)
+    }
+
+    private static func rasterizeCGImage(_ cg: CGImage) -> DecodedImage? {
         let w = cg.width, h = cg.height
         guard w > 0, h > 0 else { return nil }
         var rgba = [UInt8](repeating: 255, count: w * h * 4)

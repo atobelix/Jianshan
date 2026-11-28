@@ -1,5 +1,7 @@
 import Foundation
+import Metal
 import simd
+import JianshanDomain
 
 /// 8x8x8 spatial chunk coordinate.
 public struct ChunkKey: Hashable, Sendable {
@@ -28,7 +30,6 @@ public struct GlobalCellKey: Hashable, Sendable {
 }
 
 /// 12-byte FP32 voxel layout shared identically by Metal Compute and CPU reference paths (RFC v2.0 §5.3.1, Review R3-③).
-/// Avoids Float16 accumulation stagnation when weights grow above 32.
 public struct VoxelCell12B: Sendable {
     public var tsdf: Float
     public var weight: Float
@@ -123,44 +124,116 @@ public struct UnifiedLiveMeshSnapshot: Sendable {
     }
 }
 
-/// Actor-owned contiguous chunk storage for 8x8x8 12-byte voxels (RFC v2.0 §5.3.1, Review I).
-/// No raw pointers ever escape this actor.
-public final class VoxelChunkStore: @unchecked Sendable {
-    public static let chunkSide = 8
-    public static let voxelsPerChunk = 512
+/// Internal chunk store owned exclusively by `actor TSDFFusionEngine` (Review A5/B1/B2/B5/C8).
+/// - Backed by a resident `.storageModeShared` `MTLBuffer` on Apple Silicon (zero per-frame full-pool CPU<->GPU copy!).
+/// - Implements real LRU chunk eviction when `maxChunks` is reached.
+/// - Uses `0.8 * voxelSize` ray-march step and rejects out-of-range chunk coordinates instead of clamping.
+internal final class VoxelChunkStore {
+    static let chunkSide = 8
+    static let voxelsPerChunk = 512
+    static let minDepthMeters: Float = 0.22
+    static let maxDepthMeters: Float = 7.5
 
-    public let voxelSize: Float
-    public let maxChunks: Int
+    let voxelSize: Float
+    let maxChunks: Int
 
     private var keyToSlot: [ChunkKey: Int] = [:]
     private var slotToKey: [ChunkKey] = []
     private var lastTouched: [UInt32] = []
-    public var pool: [VoxelCell12B] = []
     private var dirtyChunks: Set<ChunkKey> = []
+    private var evictedChunks: Set<ChunkKey> = []
     private var frameStamp: UInt32 = 0
 
-    public init(voxelSize: Float, maxChunks: Int) {
+    // Resident shared Metal buffer (zero-copy CPU+GPU unified memory) or CPU fallback array
+    private let device: MTLDevice?
+    private var residentBuffer: MTLBuffer?
+    private var capacityChunks: Int = 0
+    private var cpuFallbackPool: [VoxelCell12B] = []
+
+    init(voxelSize: Float, maxChunks: Int, device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
         self.voxelSize = max(0.01, voxelSize)
         self.maxChunks = max(16, maxChunks)
+        self.device = device
     }
 
-    public var allocatedChunkCount: Int { slotToKey.count }
+    var allocatedChunkCount: Int { slotToKey.count }
 
-    public func reset() {
+    var metalBuffer: MTLBuffer? { residentBuffer }
+
+    func reset() {
         keyToSlot.removeAll(keepingCapacity: false)
         slotToKey.removeAll(keepingCapacity: false)
         lastTouched.removeAll(keepingCapacity: false)
-        pool.removeAll(keepingCapacity: false)
         dirtyChunks.removeAll(keepingCapacity: false)
+        evictedChunks.removeAll(keepingCapacity: false)
+        residentBuffer = nil
+        capacityChunks = 0
+        cpuFallbackPool.removeAll(keepingCapacity: false)
         frameStamp = 0
     }
 
-    public func slot(for key: ChunkKey) -> Int? {
-        keyToSlot[key]
+    private func ensureCapacity(chunks needed: Int) {
+        guard needed > capacityChunks else { return }
+        let newCap = min(maxChunks, max(needed, max(64, capacityChunks * 2)))
+        let voxelCount = newCap * Self.voxelsPerChunk
+
+        if let device {
+            let bytes = voxelCount * MemoryLayout<VoxelCell12B>.stride
+            if let newBuf = device.makeBuffer(length: bytes, options: .storageModeShared) {
+                let dst = newBuf.contents().bindMemory(to: VoxelCell12B.self, capacity: voxelCount)
+                if let oldBuf = residentBuffer, capacityChunks > 0 {
+                    let oldVoxels = capacityChunks * Self.voxelsPerChunk
+                    let src = oldBuf.contents().bindMemory(to: VoxelCell12B.self, capacity: oldVoxels)
+                    dst.update(from: src, count: oldVoxels)
+                    for i in oldVoxels..<voxelCount { dst[i] = VoxelCell12B() }
+                } else {
+                    for i in 0..<voxelCount { dst[i] = VoxelCell12B() }
+                }
+                residentBuffer = newBuf
+                capacityChunks = newCap
+                return
+            }
+        }
+        // CPU-only fallback (e.g. headless Simulator)
+        let oldCount = cpuFallbackPool.count
+        if voxelCount > oldCount {
+            cpuFallbackPool.append(contentsOf: repeatElement(VoxelCell12B(), count: voxelCount - oldCount))
+        }
+        capacityChunks = newCap
     }
 
-    /// Pass A: Chunk Allocation Pass — allocates 8x8x8 chunks intersected by observed depth rays within ±trunc(z).
-    public func allocateChunks(for frame: FusionDepthInput, sampleStride: Int = 2) -> [(key: ChunkKey, slot: Int)] {
+    @inline(__always)
+    func withMutableVoxelPointer<R>(_ body: (UnsafeMutablePointer<VoxelCell12B>) -> R) -> R {
+        if let buf = residentBuffer {
+            let ptr = buf.contents().bindMemory(to: VoxelCell12B.self, capacity: capacityChunks * Self.voxelsPerChunk)
+            return body(ptr)
+        } else {
+            return cpuFallbackPool.withUnsafeMutableBufferPointer { buf in
+                body(buf.baseAddress!)
+            }
+        }
+    }
+
+    @inline(__always)
+    func voxel(gx: Int32, gy: Int32, gz: Int32) -> VoxelCell12B? {
+        let cxInt = gx >= 0 ? (gx >> 3) : ((gx - 7) / 8)
+        let cyInt = gy >= 0 ? (gy >> 3) : ((gy - 7) / 8)
+        let czInt = gz >= 0 ? (gz >> 3) : ((gz - 7) / 8)
+        guard abs(cxInt) < 16000, abs(cyInt) < 16000, abs(czInt) < 16000 else { return nil }
+        let cx = Int16(cxInt), cy = Int16(cyInt), cz = Int16(czInt)
+        guard let slot = keyToSlot[ChunkKey(cx, cy, cz)] else { return nil }
+        let lx = Int(gx - Int32(cx) * 8)
+        let ly = Int(gy - Int32(cy) * 8)
+        let lz = Int(gz - Int32(cz) * 8)
+        let idx = slot * Self.voxelsPerChunk + lx + (ly << 3) + (lz << 6)
+        if let buf = residentBuffer {
+            return buf.contents().bindMemory(to: VoxelCell12B.self, capacity: capacityChunks * Self.voxelsPerChunk)[idx]
+        }
+        return idx < cpuFallbackPool.count ? cpuFallbackPool[idx] : nil
+    }
+
+    /// Pass A: Chunk Allocation Pass with exact `0.8 * voxelSize` march step, out-of-range rejection, and real LRU eviction.
+    func allocateChunks(for frame: FusionDepthInput, sampleStride: Int = 2) -> [(key: ChunkKey, slot: Int)] {
         frameStamp &+= 1
         let w = frame.width, h = frame.height
         guard w > 4, h > 4, frame.depths.count == w * h else { return [] }
@@ -178,7 +251,7 @@ public final class VoxelChunkStore: @unchecked Sendable {
             for px in stride(from: 2, to: w - 2, by: step) {
                 let idx = py * w + px
                 let z = frame.depths[idx]
-                guard z.isFinite && z > 0.22 && z < 7.5 else { continue }
+                guard z.isFinite && z > Self.minDepthMeters && z < Self.maxDepthMeters else { continue }
                 let conf = idx < frame.confidence.count ? frame.confidence[idx] : 1.0
                 guard conf >= 0.15 else { continue }
 
@@ -193,23 +266,23 @@ public final class VoxelChunkStore: @unchecked Sendable {
 
                 let sigmaZ = max(0.015, sigmaLin * z + sigmaQuad * z * z)
                 let trunc = max(3.0 * voxelSize, 2.5 * sigmaZ)
-                let marchStep = max(voxelSize * 2.0, trunc * 0.5)
+                let marchStep = max(voxelSize * 0.8, trunc * 0.25)
 
                 var offset = -trunc
                 while offset <= trunc {
                     let p = surf + dir * offset
-                    let ck = ChunkKey(
-                        Int16(clamping: Int(floor(p.x * invChunk))),
-                        Int16(clamping: Int(floor(p.y * invChunk))),
-                        Int16(clamping: Int(floor(p.z * invChunk)))
-                    )
-                    touched.insert(ck)
+                    let cxi = Int(floor(p.x * invChunk))
+                    let cyi = Int(floor(p.y * invChunk))
+                    let czi = Int(floor(p.z * invChunk))
+                    if abs(cxi) < 16000 && abs(cyi) < 16000 && abs(czi) < 16000 {
+                        touched.insert(ChunkKey(Int16(cxi), Int16(cyi), Int16(czi)))
+                    }
                     offset += marchStep
                 }
             }
         }
 
-        // Also include existing chunks whose centers project inside this camera frustum for projective updates
+        // Include existing chunks projecting inside camera frustum
         let chunkWorld = voxelSize * Float(Self.chunkSide)
         for existingKey in slotToKey {
             let center = SIMD3<Float>(
@@ -230,25 +303,53 @@ public final class VoxelChunkStore: @unchecked Sendable {
 
         var active: [(ChunkKey, Int)] = []
         active.reserveCapacity(touched.count)
+        var evictedCount = 0
+
         for key in touched {
             if let existing = keyToSlot[key] {
                 lastTouched[existing] = frameStamp
                 active.append((key, existing))
             } else if slotToKey.count < maxChunks {
                 let newSlot = slotToKey.count
+                ensureCapacity(chunks: newSlot + 1)
                 keyToSlot[key] = newSlot
                 slotToKey.append(key)
                 lastTouched.append(frameStamp)
-                pool.append(contentsOf: repeatElement(VoxelCell12B(), count: Self.voxelsPerChunk))
                 active.append((key, newSlot))
+            } else {
+                // Real LRU eviction: recycle the oldest untouched chunk not in `touched` (Review B2)
+                var victimSlot = -1
+                var oldestStamp = UInt32.max
+                for s in 0..<slotToKey.count {
+                    let candidateKey = slotToKey[s]
+                    if touched.contains(candidateKey) { continue }
+                    if lastTouched[s] < oldestStamp {
+                        oldestStamp = lastTouched[s]
+                        victimSlot = s
+                    }
+                }
+                guard victimSlot >= 0 else { continue }
+                let oldKey = slotToKey[victimSlot]
+                keyToSlot.removeValue(forKey: oldKey)
+                evictedChunks.insert(oldKey)
+                keyToSlot[key] = victimSlot
+                slotToKey[victimSlot] = key
+                lastTouched[victimSlot] = frameStamp
+                withMutableVoxelPointer { ptr in
+                    let base = victimSlot * Self.voxelsPerChunk
+                    for i in 0..<Self.voxelsPerChunk { ptr[base + i] = VoxelCell12B() }
+                }
+                active.append((key, victimSlot))
+                evictedCount += 1
             }
+        }
+        if evictedCount > 0 {
+            JianshanLog.reconstruction.info("VoxelChunkStore LRU recycled \(evictedCount) stale chunk(s) at maxChunks=\(self.maxChunks)")
         }
         return active
     }
 
-    /// Marks updated chunks AND their -x/-y/-z negative neighbors dirty so cross-chunk Surface Nets
-    /// faces stay strictly watertight (RFC v2.0 §5.1.2, Review Item E).
-    public func markDirtyWithNegativeNeighbors(_ keys: [ChunkKey]) {
+    func markDirtyWithNegativeNeighbors(_ keys: [ChunkKey]) {
         for k in keys {
             dirtyChunks.insert(k)
             for dx: Int16 in -1...0 {
@@ -256,35 +357,20 @@ public final class VoxelChunkStore: @unchecked Sendable {
                     for dz: Int16 in -1...0 {
                         if dx == 0 && dy == 0 && dz == 0 { continue }
                         let nb = ChunkKey(k.cx &+ dx, k.cy &+ dy, k.cz &+ dz)
-                        if keyToSlot[nb] != nil {
-                            dirtyChunks.insert(nb)
-                        }
+                        if keyToSlot[nb] != nil { dirtyChunks.insert(nb) }
                     }
                 }
             }
         }
     }
 
-    public func consumeDirtyChunks() -> [ChunkKey] {
-        let list = Array(dirtyChunks)
+    func consumeDirtyAndEvicted() -> (dirty: [ChunkKey], evicted: [ChunkKey]) {
+        let d = Array(dirtyChunks)
+        let e = Array(evictedChunks)
         dirtyChunks.removeAll(keepingCapacity: true)
-        return list
+        evictedChunks.removeAll(keepingCapacity: true)
+        return (d, e)
     }
 
-    public func allChunkKeys() -> [ChunkKey] {
-        slotToKey
-    }
-
-    @inline(__always)
-    public func voxel(gx: Int32, gy: Int32, gz: Int32) -> VoxelCell12B? {
-        let cx = Int16(clamping: gx >= 0 ? (gx >> 3) : ((gx - 7) / 8))
-        let cy = Int16(clamping: gy >= 0 ? (gy >> 3) : ((gy - 7) / 8))
-        let cz = Int16(clamping: gz >= 0 ? (gz >> 3) : ((gz - 7) / 8))
-        guard let slot = keyToSlot[ChunkKey(cx, cy, cz)] else { return nil }
-        let lx = Int(gx - Int32(cx) * 8)
-        let ly = Int(gy - Int32(cy) * 8)
-        let lz = Int(gz - Int32(cz) * 8)
-        let localIdx = lx + (ly << 3) + (lz << 6)
-        return pool[slot * Self.voxelsPerChunk + localIdx]
-    }
+    func allChunkKeys() -> [ChunkKey] { slotToKey }
 }

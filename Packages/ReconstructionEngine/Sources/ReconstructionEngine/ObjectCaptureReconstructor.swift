@@ -110,157 +110,215 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
                 let selectedIndices = Array(stride(from: 0, to: keyframes.count, by: strideStep))
                 let selectedKeyframes = selectedIndices.map { keyframes[$0] }
 
-                // Load v2 scale_priors.bin (or synthesize from v1 preview_cloud.ply for backward compatibility)
-                var priors = loadScalePriors(bundleURL: bundleURL)
-                if priors.anchors.isEmpty, FileManager.default.fileExists(atPath: previewPLY.path),
-                   let rawCloud = try? meshIO.readPLY(from: previewPLY) {
-                    let fallbackAnchors = rawCloud.vertices.enumerated().map { idx, v in
-                        ScalePriorAnchor(
-                            id: UInt64(idx), position: v,
-                            color: idx < rawCloud.vertexColors.count ? rawCloud.vertexColors[idx] : [150, 154, 150],
-                            observations: 5, stdDevMeters: 0.03, maxBaselineMeters: 0.15, weight: 0.6
-                        )
-                    }
-                    priors = ScalePriorBundle(schemaVersion: 1, anchors: fallbackAnchors)
-                }
-
-                continuation.yield(ReconstructionProgress(
-                    fractionCompleted: 0.05,
-                    stage: .preparing,
-                    message: "Stage 1：加载/推理方向校正深度（共 \(selectedKeyframes.count) 个机位，保持屏幕常亮）...",
-                    cameraTrajectory: trajectory,
-                    activeCameraIndex: 0
-                ))
-
-                // Stage 1: Orientation-corrected disparity inference (reusing live cache when present)
-                var scaleInputs: [ScaleLockFrameInput] = []
-                var decodedViews: [(luma: [Float], rgba: [UInt8])] = []
-                scaleInputs.reserveCapacity(selectedKeyframes.count)
-                decodedViews.reserveCapacity(selectedKeyframes.count)
-
-                for (stepIdx, kf) in selectedKeyframes.enumerated() {
-                    if isCancelled || Task.isCancelled { continuation.finish(); return }
-                    let stepStart = Date()
-                    let imgURL = inputFramesDirectory.appendingPathComponent(kf.imageFilename)
-                    let cacheURL = kf.depthCacheFilename.map { depthsDir.appendingPathComponent($0) }
-                        ?? depthsDir.appendingPathComponent(String(format: "%04d_disp.f16", kf.index))
-                    let orientCode = kf.captureOrientationCode ?? 0
-
-                    if let disp = depthEstimator.estimateDisparity(imageURL: imgURL, orientationCode: orientCode, cacheURL: cacheURL),
-                       kf.cameraTransform.count == 16, kf.intrinsics.count == 9 {
-                        let c2w = make4x4(kf.cameraTransform)
-                        let intr = make3x3(kf.intrinsics)
-                        scaleInputs.append(ScaleLockFrameInput(frameIndex: kf.index, disparity: disp, camToWorld: c2w, intrinsics: intr))
-                        let (luma, rgba) = decodeScaledLumaAndRGBA(url: imgURL, width: disp.width, height: disp.height)
-                        decodedViews.append((luma, rgba))
-                    }
-
-                    let pace = await thermalPacer.paceAfterStep(durationSeconds: Date().timeIntervalSince(stepStart))
-                    if pace.shouldPauseCritical {
-                        await thermalPacer.saveCheckpoint(stage: "stage1_depth", completedStep: stepIdx, totalSteps: selectedKeyframes.count, in: outDir)
-                        continuation.finish(throwing: ReconstructionError.thermalShutdown)
-                        return
-                    }
-                    let frac = 0.06 + 0.24 * (Double(stepIdx + 1) / Double(max(1, selectedKeyframes.count)))
-                    continuation.yield(ReconstructionProgress(
-                        fractionCompleted: frac,
-                        stage: .preparing,
-                        message: pace.isThrottling ? "智能温控稳态推理 \(stepIdx + 1)/\(selectedKeyframes.count)..." : "准备关键帧深度 \(stepIdx + 1)/\(selectedKeyframes.count)...",
-                        cameraTrajectory: trajectory,
-                        activeCameraIndex: selectedIndices[stepIdx]
-                    ))
-                }
-
-                guard !scaleInputs.isEmpty else {
-                    throw ReconstructionError.insufficientFrames(minimumRequired: 3)
-                }
-
-                // Stage 1B: Global Nonlinear LM Scale Lock (zero TSDF self-bootstrap!)
-                let scaleSol = MetricScaleLockSolver.solveGlobal(frames: scaleInputs, priors: priors)
-                writeDiagnosticCSV(scaleSol.diagnosticCSV, to: bundleURL)
-                JianshanLog.reconstruction.info("ScaleLock tier=\(scaleSol.confidenceTier.rawValue, privacy: .public) rms=\(scaleSol.verificationRMSMeters)m LM=\(scaleSol.lmIterations)")
-
-                // Build PhotometricViews from Stage 1 locked metric depth
-                var photoViews: [PhotometricView] = []
-                photoViews.reserveCapacity(scaleInputs.count)
-                for k in scaleInputs.indices {
-                    let inp = scaleInputs[k]
-                    let (a, b) = scaleSol.params[k]
-                    var priorZ = [Float](repeating: 0, count: inp.disparity.values.count)
-                    for i in priorZ.indices {
-                        let d = Double(inp.disparity.values[i])
-                        guard d.isFinite && d > 1e-4 else { continue }
-                        let invZ = a * d + b
-                        if invZ > 0.13 && invZ < 4.5 {
-                            priorZ[i] = Float(1.0 / invZ)
+                // Check for resumable Stage 3 or Stage 1 checkpoint artifact (Review A1)
+                let existingCheckpoint = await thermalPacer.loadCheckpoint(
+                    in: outDir,
+                    expectedQuality: quality.rawValue,
+                    expectedKeyframeCount: keyframes.count
+                )
+                var resumedMesh3D: TerrainMesh?
+                var resumedConfidenceTier: ScaleConfidenceTier?
+                if let cp = existingCheckpoint, cp.stage == .stage3MeshExtracted,
+                   let meshFile = cp.stage3MeshFilename {
+                    let stage3URL = outDir.appendingPathComponent(meshFile)
+                    if let loaded = try? meshIO.readPLY(from: stage3URL), !loaded.triangles.isEmpty {
+                        resumedMesh3D = loaded
+                        if let s1File = cp.stage1ArtifactFilename,
+                           let s1 = await thermalPacer.loadStage1Artifact(in: outDir, filename: s1File) {
+                            resumedConfidenceTier = s1.confidenceTier
                         }
+                        JianshanLog.reconstruction.info("Resumed reconstruction directly from Stage 3 checkpoint (\(loaded.triangles.count) tris)")
                     }
-                    photoViews.append(PhotometricView(
-                        width: inp.disparity.width, height: inp.disparity.height,
-                        luma: decodedViews[k].luma, priorDepth: priorZ,
-                        camToWorld: inp.camToWorld, fx: inp.fx, fy: inp.fy, cx: inp.cx, cy: inp.cy
-                    ))
                 }
 
-                // Stage 2 + Stage 3: Narrow-Band Multi-View Photometric Refinement + Unified SpatialFusionCore TSDF
-                let fusion = TSDFFusionEngine(voxelSize: voxelSize, maxChunks: 24_000)
-                for k in photoViews.indices {
-                    if isCancelled || Task.isCancelled { continuation.finish(); return }
-                    let stepStart = Date()
+                var mesh3D: TerrainMesh
+                var finalTier: ScaleConfidenceTier = resumedConfidenceTier ?? .tierB
 
-                    let nbIndices = [k - 2, k - 1, k + 1, k + 2].filter { $0 >= 0 && $0 < photoViews.count && $0 != k }
-                    let neighbors = nbIndices.map { photoViews[$0] }
-                    let refined = photoRefiner.refine(reference: photoViews[k], neighbors: neighbors, preferGPU: true)
-
-                    let fusionInput = FusionDepthInput(
-                        width: refined.width, height: refined.height,
-                        depths: refined.refinedDepth, confidence: refined.confidence,
-                        rgbBytes: decodedViews[k].rgba,
-                        camToWorld: photoViews[k].camToWorld,
-                        fx: photoViews[k].fx, fy: photoViews[k].fy, cx: photoViews[k].cx, cy: photoViews[k].cy,
-                        isLiDAR: priors.hasLiDARDepth
-                    )
-                    let activeChunks = await fusion.integrate(fusionInput, sampleStride: 2, frameBaseWeight: 1.0, preferGPU: true)
-                    let pace = await thermalPacer.paceAfterStep(durationSeconds: Date().timeIntervalSince(stepStart))
-                    if pace.shouldPauseCritical {
-                        await thermalPacer.saveCheckpoint(stage: "stage3_fusion", completedStep: k, totalSteps: photoViews.count, in: outDir)
-                        continuation.finish(throwing: ReconstructionError.thermalShutdown)
-                        return
+                if let readyMesh = resumedMesh3D {
+                    mesh3D = readyMesh
+                } else {
+                    // Load v2 scale_priors.bin (or synthesize from v1 preview_cloud.ply for backward compatibility)
+                    var priors = loadScalePriors(bundleURL: bundleURL)
+                    if priors.anchors.isEmpty, FileManager.default.fileExists(atPath: previewPLY.path),
+                       let rawCloud = try? meshIO.readPLY(from: previewPLY) {
+                        let fallbackAnchors = rawCloud.vertices.enumerated().map { idx, v in
+                            ScalePriorAnchor(
+                                id: UInt64(idx), position: v,
+                                color: idx < rawCloud.vertexColors.count ? rawCloud.vertexColors[idx] : [150, 154, 150],
+                                observations: 5, stdDevMeters: 0.03, maxBaselineMeters: 0.15, weight: 0.6
+                            )
+                        }
+                        priors = ScalePriorBundle(schemaVersion: 1, anchors: fallbackAnchors)
                     }
 
-                    let preview = await fusion.extractColoredPreviewCloud(minConfidenceWeight: k >= 3 ? 1.5 : 0.7, maxPoints: 5000)
-                    let frac = 0.32 + 0.46 * (Double(k + 1) / Double(max(1, photoViews.count)))
                     continuation.yield(ReconstructionProgress(
-                        fractionCompleted: frac,
-                        stage: .denseReconstruction,
-                        iterationIndex: k + 1,
-                        totalIterations: photoViews.count,
-                        message: "光度精修与体素融合 \(k + 1)/\(photoViews.count)（\(activeChunks) 活跃块）...",
-                        previewMesh: preview.vertices.isEmpty ? nil : preview,
+                        fractionCompleted: 0.05,
+                        stage: .preparing,
+                        message: "Stage 1：加载/推理方向校正深度（共 \(selectedKeyframes.count) 个机位，保持屏幕常亮）...",
                         cameraTrajectory: trajectory,
-                        activeCameraIndex: selectedIndices[k]
+                        activeCameraIndex: 0
                     ))
-                }
 
-                // Stage 3B: Full Surface Nets extraction + Crease-Preserving Taubin + Boundary-Constrained QEM
-                continuation.yield(ReconstructionProgress(
-                    fractionCompleted: 0.80,
-                    stage: .smoothingIterations,
-                    message: "提取流形网格并执行保锐边 Taubin + QEM 简化...",
-                    cameraTrajectory: trajectory,
-                    activeCameraIndex: selectedIndices.last
-                ))
-                let minW: Float = photoViews.count >= 5 ? max(1.8, Float(photoViews.count) * 0.12) : 0.8
-                var mesh3D = await fusion.extractFullTerrainMesh(minConfidenceWeight: minW)
-                if mesh3D.triangles.isEmpty {
-                    mesh3D = await fusion.extractFullTerrainMesh(minConfidenceWeight: 0.6)
+                    // Stage 1: Orientation-corrected disparity inference (reusing live cache when present)
+                    var scaleInputs: [ScaleLockFrameInput] = []
+                    var decodedViews: [(luma: [Float], rgba: [UInt8])] = []
+                    scaleInputs.reserveCapacity(selectedKeyframes.count)
+                    decodedViews.reserveCapacity(selectedKeyframes.count)
+
+                    for (stepIdx, kf) in selectedKeyframes.enumerated() {
+                        if isCancelled || Task.isCancelled { continuation.finish(); return }
+                        await thermalPacer.waitUntilActiveIfSuspended()
+                        let stepStart = Date()
+                        let imgURL = inputFramesDirectory.appendingPathComponent(kf.imageFilename)
+                        let cacheURL = kf.depthCacheFilename.map { depthsDir.appendingPathComponent($0) }
+                            ?? depthsDir.appendingPathComponent(String(format: "%04d_disp.f16", kf.index))
+                        let orientCode = kf.captureOrientationCode ?? 0
+
+                        if let disp = depthEstimator.estimateDisparity(imageURL: imgURL, orientationCode: orientCode, cacheURL: cacheURL),
+                           kf.cameraTransform.count == 16, kf.intrinsics.count == 9 {
+                            let c2w = make4x4(kf.cameraTransform)
+                            let intr = make3x3(kf.intrinsics)
+                            scaleInputs.append(ScaleLockFrameInput(frameIndex: kf.index, disparity: disp, camToWorld: c2w, intrinsics: intr))
+                            let (luma, rgba) = decodeScaledLumaAndRGBA(url: imgURL, width: disp.width, height: disp.height)
+                            decodedViews.append((luma, rgba))
+                        }
+
+                        let pace = await thermalPacer.paceAfterStep(durationSeconds: Date().timeIntervalSince(stepStart))
+                        if pace.shouldPauseCritical {
+                            continuation.finish(throwing: ReconstructionError.thermalShutdown)
+                            return
+                        }
+                        let frac = 0.06 + 0.24 * (Double(stepIdx + 1) / Double(max(1, selectedKeyframes.count)))
+                        continuation.yield(ReconstructionProgress(
+                            fractionCompleted: frac,
+                            stage: .preparing,
+                            message: pace.isThrottling ? "智能温控稳态推理 \(stepIdx + 1)/\(selectedKeyframes.count)..." : "准备关键帧深度 \(stepIdx + 1)/\(selectedKeyframes.count)...",
+                            cameraTrajectory: trajectory,
+                            activeCameraIndex: selectedIndices[stepIdx]
+                        ))
+                    }
+
+                    guard !scaleInputs.isEmpty else {
+                        throw ReconstructionError.insufficientFrames(minimumRequired: 3)
+                    }
+
+                    // Stage 1B: Reuse Stage 1 checkpoint params if matching, else run nonlinear LM scale lock
+                    let scaleParams: [(alpha: Double, beta: Double)]
+                    if let cp = existingCheckpoint,
+                       let s1File = cp.stage1ArtifactFilename,
+                       let s1 = await thermalPacer.loadStage1Artifact(in: outDir, filename: s1File),
+                       s1.frameIndices == scaleInputs.map(\.frameIndex),
+                       s1.alphas.count == scaleInputs.count, s1.betas.count == scaleInputs.count {
+                        scaleParams = zip(s1.alphas, s1.betas).map { ($0, $1) }
+                        finalTier = s1.confidenceTier
+                        JianshanLog.reconstruction.info("Resumed Stage 1 locked scale parameters from checkpoint")
+                    } else {
+                        let scaleSol = MetricScaleLockSolver.solveGlobal(frames: scaleInputs, priors: priors)
+                        writeDiagnosticCSV(scaleSol.diagnosticCSV, to: bundleURL)
+                        scaleParams = scaleSol.params
+                        finalTier = scaleSol.confidenceTier
+                        let s1Artifact = Stage1CheckpointArtifact(
+                            qualityRaw: quality.rawValue,
+                            frameIndices: scaleInputs.map(\.frameIndex),
+                            alphas: scaleSol.params.map(\.alpha),
+                            betas: scaleSol.params.map(\.beta),
+                            confidenceTier: scaleSol.confidenceTier,
+                            verificationRMSMeters: scaleSol.verificationRMSMeters,
+                            savedAt: Date()
+                        )
+                        await thermalPacer.saveStage1Artifact(s1Artifact, keyframeCount: keyframes.count, in: outDir)
+                        JianshanLog.reconstruction.info("ScaleLock tier=\(scaleSol.confidenceTier.rawValue, privacy: .public) rms=\(scaleSol.verificationRMSMeters)m LM=\(scaleSol.lmIterations)")
+                    }
+
+                    // Build PhotometricViews from Stage 1 locked metric depth
+                    var photoViews: [PhotometricView] = []
+                    photoViews.reserveCapacity(scaleInputs.count)
+                    for k in scaleInputs.indices {
+                        let inp = scaleInputs[k]
+                        let (a, b) = scaleParams[k]
+                        var priorZ = [Float](repeating: 0, count: inp.disparity.values.count)
+                        for i in priorZ.indices {
+                            let d = Double(inp.disparity.values[i])
+                            guard d.isFinite && d > 1e-4 else { continue }
+                            let invZ = a * d + b
+                            if invZ > 0.13 && invZ < 4.5 {
+                                priorZ[i] = Float(1.0 / invZ)
+                            }
+                        }
+                        photoViews.append(PhotometricView(
+                            width: inp.disparity.width, height: inp.disparity.height,
+                            luma: decodedViews[k].luma, priorDepth: priorZ,
+                            camToWorld: inp.camToWorld, fx: inp.fx, fy: inp.fy, cx: inp.cx, cy: inp.cy
+                        ))
+                    }
+
+                    // Stage 2 + Stage 3: Narrow-Band Multi-View Photometric Refinement + Unified SpatialFusionCore TSDF
+                    let fusion = TSDFFusionEngine(voxelSize: voxelSize, maxChunks: 24_000)
+                    for k in photoViews.indices {
+                        if isCancelled || Task.isCancelled { continuation.finish(); return }
+                        await thermalPacer.waitUntilActiveIfSuspended()
+                        let stepStart = Date()
+
+                        let nbIndices = [k - 2, k - 1, k + 1, k + 2].filter { $0 >= 0 && $0 < photoViews.count && $0 != k }
+                        let neighbors = nbIndices.map { photoViews[$0] }
+                        let refined = photoRefiner.refine(reference: photoViews[k], neighbors: neighbors, preferGPU: true)
+
+                        let fusionInput = FusionDepthInput(
+                            width: refined.width, height: refined.height,
+                            depths: refined.refinedDepth, confidence: refined.confidence,
+                            rgbBytes: decodedViews[k].rgba,
+                            camToWorld: photoViews[k].camToWorld,
+                            fx: photoViews[k].fx, fy: photoViews[k].fy, cx: photoViews[k].cx, cy: photoViews[k].cy,
+                            isLiDAR: priors.hasLiDARDepth
+                        )
+                        let activeChunks = await fusion.integrate(fusionInput, sampleStride: 2, frameBaseWeight: 1.0, preferGPU: true)
+                        let pace = await thermalPacer.paceAfterStep(durationSeconds: Date().timeIntervalSince(stepStart))
+                        if pace.shouldPauseCritical {
+                            continuation.finish(throwing: ReconstructionError.thermalShutdown)
+                            return
+                        }
+
+                        let preview = await fusion.extractColoredPreviewCloud(minConfidenceWeight: k >= 3 ? 1.5 : 0.7, maxPoints: 5000)
+                        let frac = 0.32 + 0.46 * (Double(k + 1) / Double(max(1, photoViews.count)))
+                        continuation.yield(ReconstructionProgress(
+                            fractionCompleted: frac,
+                            stage: .denseReconstruction,
+                            iterationIndex: k + 1,
+                            totalIterations: photoViews.count,
+                            message: "光度精修与体素融合 \(k + 1)/\(photoViews.count)（\(activeChunks) 活跃块）...",
+                            previewMesh: preview.vertices.isEmpty ? nil : preview,
+                            cameraTrajectory: trajectory,
+                            activeCameraIndex: selectedIndices[k]
+                        ))
+                    }
+
+                    // Stage 3B: Full Surface Nets extraction + Crease-Preserving Taubin + Boundary-Constrained QEM
+                    await thermalPacer.waitUntilActiveIfSuspended()
+                    continuation.yield(ReconstructionProgress(
+                        fractionCompleted: 0.80,
+                        stage: .smoothingIterations,
+                        message: "提取流形网格并执行保锐边 Taubin + QEM 简化...",
+                        cameraTrajectory: trajectory,
+                        activeCameraIndex: selectedIndices.last
+                    ))
+                    let minW: Float = photoViews.count >= 5 ? max(1.8, Float(photoViews.count) * 0.12) : 0.8
+                    var extracted = await fusion.extractFullTerrainMesh(minConfidenceWeight: minW)
+                    if extracted.triangles.isEmpty {
+                        extracted = await fusion.extractFullTerrainMesh(minConfidenceWeight: 0.6)
+                    }
+                    await fusion.reset()
+                    if !extracted.triangles.isEmpty {
+                        extracted = MeshPostProcessor.cleanAndSmooth(extracted, smoothingIterations: 5, targetTriangles: targetTris)
+                        // Persist Stage 3 mesh checkpoint before entering Stage 4 texturing
+                        let s3File = "model_stage3_raw.ply"
+                        try? meshIO.writePLY(extracted, to: outDir.appendingPathComponent(s3File))
+                        await thermalPacer.saveStage3Checkpoint(qualityRaw: quality.rawValue, keyframeCount: keyframes.count, meshFilename: s3File, in: outDir)
+                    }
+                    mesh3D = extracted
                 }
-                // Release GPU voxel pool immediately before 4096^2 texture baking to keep peak RAM < 260 MB
-                await fusion.reset()
 
                 if !mesh3D.triangles.isEmpty {
-                    mesh3D = MeshPostProcessor.cleanAndSmooth(mesh3D, smoothingIterations: 5, targetTriangles: targetTris)
-
+                    await thermalPacer.waitUntilActiveIfSuspended()
                     // Stage 4: Decoupled Uniform-Density Chart Texture Baking (4096^2 + Z-Buffer + Linear Harmonization)
                     continuation.yield(ReconstructionProgress(
                         fractionCompleted: 0.89,
@@ -286,13 +344,13 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
                     let objOut = outDir.appendingPathComponent("model_raw.obj")
                     try meshIO.writePLY(mesh3D, to: plyOut)
                     try meshIO.writeOBJ(mesh3D, to: objOut, perTriangleUVs: baked?.perTriangleUVs, textureFilename: baked != nil ? "model_texture.png" : nil)
-                    await thermalPacer.clearCheckpoint(in: outDir)
+                    await thermalPacer.clearCheckpoints(in: outDir)
 
                     continuation.yield(ReconstructionProgress(
                         fractionCompleted: 1.0,
                         stage: .completed,
                         estimatedRemainingSeconds: 0,
-                        message: "三维空间重建完成（\(mesh3D.triangles.count) 面 · \(scaleSol.confidenceTier.displayBadge)）",
+                        message: "三维空间重建完成（\(mesh3D.triangles.count) 面 · \(finalTier.displayBadge)）",
                         outputModelURL: plyOut,
                         previewMesh: mesh3D,
                         cameraTrajectory: nil,

@@ -2,10 +2,9 @@ import Foundation
 import simd
 import JianshanDomain
 
-/// Crack-free incremental Surface Nets mesher keyed by `GlobalCellKey` (RFC v2.0 §5.1.2, Review Item E).
-/// Vertices are keyed by global cell coordinates so faces generated in one chunk cleanly reference
-/// vertices in `-x/-y/-z` neighbor chunks before linear index compaction.
-public final class GlobalSurfaceNetsMesher: @unchecked Sendable {
+/// Crack-free incremental Surface Nets mesher keyed by `GlobalCellKey` (RFC v2.0 §5.1.2, Review A8/B3/E).
+/// Owned internally by `actor TSDFFusionEngine`.
+internal final class GlobalSurfaceNetsMesher {
     private struct CellVertex {
         let position: SIMD3<Float>
         let confidence: Float
@@ -30,26 +29,60 @@ public final class GlobalSurfaceNetsMesher: @unchecked Sendable {
         (0, 4), (1, 5), (2, 6), (3, 7)
     ]
 
-    public init(store: VoxelChunkStore) {
+    init(store: VoxelChunkStore) {
         self.store = store
     }
 
-    public func reset() {
+    func reset() {
         chunkCaches.removeAll(keepingCapacity: false)
     }
 
-    /// Re-extracts ONLY dirty chunks (including -x/-y/-z propagated neighbors) and compacts all chunks
-    /// into one continuous `UnifiedLiveMeshSnapshot`.
-    public func updateDirtyChunksAndCompact(minConfidenceWeight: Float) -> UnifiedLiveMeshSnapshot {
-        let dirty = store.consumeDirtyChunks()
+    /// Re-extracts ONLY dirty chunks (dropping any LRU-evicted chunks) and compacts all chunks.
+    func updateDirtyChunksAndCompact(minConfidenceWeight: Float) -> UnifiedLiveMeshSnapshot {
+        let (dirty, evicted) = store.consumeDirtyAndEvicted()
+        for ev in evicted { chunkCaches.removeValue(forKey: ev) }
         for ck in dirty {
             chunkCaches[ck] = extractChunk(ck, minWeight: minConfidenceWeight)
         }
         return compactAllChunks()
     }
 
+    /// Read-only preview cloud sampling directly from store chunks WITHOUT consuming `dirtyChunks` (Review A8).
+    func sampleReadOnlyPreviewCloud(minConfidenceWeight: Float, maxPoints: Int) -> TerrainMesh {
+        let keys = store.allChunkKeys()
+        guard !keys.isEmpty else { return TerrainMesh(vertices: [], triangles: []) }
+        let vSize = store.voxelSize
+        var verts: [[Double]] = []
+        var cols: [[UInt8]] = []
+        verts.reserveCapacity(min(maxPoints, 5000))
+        cols.reserveCapacity(min(maxPoints, 5000))
+
+        for ck in keys {
+            let ox = Int32(ck.cx) * 8, oy = Int32(ck.cy) * 8, oz = Int32(ck.cz) * 8
+            for lz: Int32 in stride(from: 0, to: 8, by: 2) {
+                for ly: Int32 in stride(from: 0, to: 8, by: 2) {
+                    for lx: Int32 in stride(from: 0, to: 8, by: 2) {
+                        guard let v = store.voxel(gx: ox + lx, gy: oy + ly, gz: oz + lz),
+                              v.weight >= minConfidenceWeight, abs(v.tsdf) <= 0.35 else { continue }
+                        verts.append([
+                            (Double(ox + lx) + 0.5) * Double(vSize),
+                            (Double(oy + ly) + 0.5) * Double(vSize),
+                            (Double(oz + lz) + 0.5) * Double(vSize)
+                        ])
+                        let c = VoxelCell12B.unpackRGB565(v.color565)
+                        cols.append([c.x, c.y, c.z])
+                        if verts.count >= maxPoints {
+                            return TerrainMesh(vertices: verts, triangles: [], vertexColors: cols)
+                        }
+                    }
+                }
+            }
+        }
+        return TerrainMesh(vertices: verts, triangles: [], vertexColors: cols)
+    }
+
     /// Full extraction across all allocated chunks for offline high-precision output.
-    public func extractFullTerrainMesh(minConfidenceWeight: Float) -> TerrainMesh {
+    func extractFullTerrainMesh(minConfidenceWeight: Float) -> TerrainMesh {
         chunkCaches.removeAll(keepingCapacity: true)
         for ck in store.allChunkKeys() {
             chunkCaches[ck] = extractChunk(ck, minWeight: minConfidenceWeight)
@@ -98,7 +131,9 @@ public final class GlobalSurfaceNetsMesher: @unchecked Sendable {
                         rgbSum += SIMD3<Float>(Float(rgb.x), Float(rgb.y), Float(rgb.z))
                         rgbCount += 1
                     }
-                    guard valid >= 4 && hasNeg && hasPos else { continue }
+                    // Symmetric validity requirement (Review B3): >= 2 valid corners with sign change
+                    // guarantees every sign-changing edge has all 4 surrounding cell vertices present.
+                    guard valid >= 2 && hasNeg && hasPos else { continue }
 
                     var posSum = SIMD3<Float>.zero
                     var crossings = 0

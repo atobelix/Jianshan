@@ -175,6 +175,7 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
     }
 
     /// Atomically swaps the unified 3D progress mesh GPU buffer from an immutable snapshot.
+    /// When exceeding 45k triangles, prioritizes triangles closest to the current camera (Review B12).
     public func updateUnifiedMesh(_ snapshot: UnifiedLiveMeshSnapshot) {
         guard let device else { return }
         let triCount = snapshot.indices.count / 3
@@ -186,15 +187,37 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
             return
         }
 
-        // Expand per-triangle barycentrics so fragment `fwidth(bary)` renders crisp 1px AA edges
-        let maxTris = min(triCount, 45_000)
+        let cap = 45_000
+        var selectedTriIndices: [Int]
+        if triCount <= cap {
+            selectedTriIndices = Array(0..<triCount)
+        } else {
+            let camPos: SIMD3<Float> = stateLock.withLock { st in
+                if let f = st.latestFrame {
+                    let c = f.camera.transform.columns.3
+                    return SIMD3<Float>(c.x, c.y, c.z)
+                }
+                return .zero
+            }
+            var scored: [(t: Int, distSq: Float)] = []
+            scored.reserveCapacity(triCount)
+            for t in 0..<triCount {
+                let i0 = Int(snapshot.indices[t * 3])
+                guard i0 < snapshot.positions.count else { continue }
+                let d = snapshot.positions[i0] - camPos
+                scored.append((t, simd_dot(d, d)))
+            }
+            scored.sort { $0.distSq < $1.distSq }
+            selectedTriIndices = scored.prefix(cap).map(\.t)
+        }
+
         var verts: [MeshVertexGPU] = []
-        verts.reserveCapacity(maxTris * 3)
+        verts.reserveCapacity(selectedTriIndices.count * 3)
         let b0 = SIMD3<Float>(1, 0, 0)
         let b1 = SIMD3<Float>(0, 1, 0)
         let b2 = SIMD3<Float>(0, 0, 1)
 
-        for t in 0..<maxTris {
+        for t in selectedTriIndices {
             let i0 = Int(snapshot.indices[t * 3])
             let i1 = Int(snapshot.indices[t * 3 + 1])
             let i2 = Int(snapshot.indices[t * 3 + 2])
