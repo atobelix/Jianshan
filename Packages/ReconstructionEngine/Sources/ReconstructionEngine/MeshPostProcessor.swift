@@ -12,10 +12,11 @@ public enum MeshPostProcessor {
     public static func cleanAndSmooth(
         _ mesh: TerrainMesh,
         smoothingIterations: Int = 5,
+        minComponentTriangles: Int = 24,
         targetTriangles: Int? = nil
     ) -> TerrainMesh {
         guard !mesh.vertices.isEmpty, !mesh.triangles.isEmpty else { return mesh }
-        let pruned = pruneSmallComponents(mesh, minTriangleCount: 24, keepFractionOfLargest: 0.015)
+        let pruned = pruneSmallComponents(mesh, minTriangleCount: minComponentTriangles, keepFractionOfLargest: 0.015)
         let smoothed = creasePreservingTaubinSmooth(pruned, iterations: smoothingIterations, lambda: 0.45, mu: -0.47)
         if let target = targetTriangles, smoothed.triangles.count > target {
             return decimateQEM(smoothed, targetTriangleCount: target)
