@@ -11,6 +11,24 @@ public struct Stage1CheckpointArtifact: Codable, Sendable {
     public let confidenceTier: ScaleConfidenceTier
     public let verificationRMSMeters: Double
     public let savedAt: Date
+
+    public init(
+        qualityRaw: String,
+        frameIndices: [Int],
+        alphas: [Double],
+        betas: [Double],
+        confidenceTier: ScaleConfidenceTier,
+        verificationRMSMeters: Double,
+        savedAt: Date = Date()
+    ) {
+        self.qualityRaw = qualityRaw
+        self.frameIndices = frameIndices
+        self.alphas = alphas
+        self.betas = betas
+        self.confidenceTier = confidenceTier
+        self.verificationRMSMeters = verificationRMSMeters
+        self.savedAt = savedAt
+    }
 }
 
 /// Persisted checkpoint manifest indicating the highest completed stage and artifact filename.

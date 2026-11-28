@@ -355,6 +355,7 @@ final class SpatialRefactorV010Tests: XCTestCase {
                 intrinsics: [110, 0, 0, 0, 110, 0, 64, 64, 1],
                 gravityVector: [0, -1, 0], sharpnessScore: 80,
                 angularVelocityRadPerSec: 0.05, estimatedOverlap: 0.85,
+                focusLensPosition: 0.5,
                 exposureDuration: exp
             )
         }
@@ -385,7 +386,13 @@ final class SpatialRefactorV010Tests: XCTestCase {
         let measured = 0.105
         let trueLen = 0.420
         let factor = trueLen / measured
-        let scaleTransform = Transform7P(scale: factor, rotation: [1, 0, 0, 0, 1, 0, 0, 0, 1], translation: [0, 0, 0])
+        let scaleTransform = Transform7P(
+            scale: factor,
+            rotation: [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+            translation: [0, 0, 0],
+            rmseMeters: 0.0,
+            perPointResiduals: [:]
+        )
         let pA = scaleTransform.apply(to: [0.0, 0.0, 0.0])
         let pB = scaleTransform.apply(to: [measured, 0.0, 0.0])
         let calibratedDist = hypot(pB[0] - pA[0], hypot(pB[1] - pA[1], pB[2] - pA[2]))
@@ -396,27 +403,29 @@ final class SpatialRefactorV010Tests: XCTestCase {
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
-        let pacer = ThermalPacingScheduler(checkpointDirectory: tmpDir)
+        let pacer = ThermalPacingScheduler()
         let stage1 = Stage1CheckpointArtifact(
+            qualityRaw: "standard",
             frameIndices: [0, 1, 2],
             alphas: [1.1, 1.0, 0.95],
             betas: [0.05, 0.02, -0.01],
-            confidenceTierRaw: ScaleConfidenceTier.tierB.rawValue,
-            verificationRMSMeters: 0.032,
-            diagnosticCSV: "frameIdx,alpha,beta,anchorCount,medianErrorMeters\n"
+            confidenceTier: .tierB,
+            verificationRMSMeters: 0.032
         )
-        await pacer.saveStage1Artifact(stage1)
-        let loaded1 = await pacer.loadStage1Artifact()
+        await pacer.saveStage1Artifact(stage1, keyframeCount: 3, in: tmpDir)
+        let cp1 = await pacer.loadCheckpoint(in: tmpDir, expectedQuality: "standard", expectedKeyframeCount: 3)
+        XCTAssertEqual(cp1?.stage, .stage1ScaleLocked)
+        let loaded1 = await pacer.loadStage1Artifact(in: tmpDir, filename: cp1!.stage1ArtifactFilename!)
         XCTAssertEqual(loaded1?.frameIndices, [0, 1, 2])
         XCTAssertEqual(loaded1?.verificationRMSMeters ?? 99, 0.032, accuracy: 1e-6)
 
-        let rawMesh = TerrainMesh(vertices: [[0, 0, 0], [1, 0, 0], [0, 1, 0]], triangles: [(0, 1, 2)])
-        await pacer.saveStage3Mesh(rawMesh)
-        let loadedMesh = await pacer.loadStage3Mesh()
-        XCTAssertEqual(loadedMesh?.triangles.count, 1)
+        await pacer.saveStage3Checkpoint(qualityRaw: "standard", keyframeCount: 3, meshFilename: "model_stage3_raw.ply", in: tmpDir)
+        let cp3 = await pacer.loadCheckpoint(in: tmpDir, expectedQuality: "standard", expectedKeyframeCount: 3)
+        XCTAssertEqual(cp3?.stage, .stage3MeshExtracted)
+        XCTAssertEqual(cp3?.stage3MeshFilename, "model_stage3_raw.ply")
 
-        await pacer.clearCheckpoints()
-        let afterClear = await pacer.loadStage1Artifact()
+        await pacer.clearCheckpoints(in: tmpDir)
+        let afterClear = await pacer.loadCheckpoint(in: tmpDir, expectedQuality: "standard", expectedKeyframeCount: 3)
         XCTAssertNil(afterClear)
     }
 }
