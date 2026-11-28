@@ -374,14 +374,23 @@ public enum MetricScaleLockSolver {
         let predInvZJ = 1.0 / zJ
         let r = predInvZJ - (aj * dJ + bj)
 
-        // Exact analytical chain rule:
-        // zJ = -(R_row2 . rayI) * zi - transIJ.z = cZ * zi - transIJ.z
-        // d(1/zJ)/d(invZi) = -(1/zJ^2) * cZ * (-1/invZi^2) = cZ / (zJ^2 * invZi^2)
+        // Exact analytical chain rule including both 1/zJ and reprojected pixel gradient d(D_j(u_j, v_j))/d(invZi):
+        // pCamJ = rRay * (1/invZi) + transIJ -> dpJ/d(invZi) = -rRay / invZi^2
         let rRay = s.rotIJ * s.rayI
-        let cZ = -rRay.z
-        let dInvZJdInvZi = cZ / max(zJ * zJ * invZi * invZi, 1e-9)
-        let drDaI = dInvZJdInvZi * s.dI
-        let drDbI = dInvZJdInvZi
+        let invZiSq = max(invZi * invZi, 1e-9)
+        let zJSq = max(zJ * zJ, 1e-9)
+        let dpJ = -rRay / invZiSq
+        let dzJ = -dpJ.z
+        let dInvZJdInvZi = -dzJ / zJSq
+
+        let duJdInvZi = s.fxJ * (zJ * dpJ.x - pCamJ.x * dzJ) / zJSq
+        let dvJdInvZi = -s.fyJ * (zJ * dpJ.y - pCamJ.y * dzJ) / zJSq
+        let dDdu = 0.5 * Double(sampleBilinear(dispJ, u: Float(uJ + 0.5), v: Float(vJ)) - sampleBilinear(dispJ, u: Float(uJ - 0.5), v: Float(vJ))) * 2.0
+        let dDdv = 0.5 * Double(sampleBilinear(dispJ, u: Float(uJ), v: Float(vJ + 0.5)) - sampleBilinear(dispJ, u: Float(uJ), v: Float(vJ - 0.5))) * 2.0
+
+        let drDInvZi = dInvZJdInvZi - aj * (dDdu * duJdInvZi + dDdv * dvJdInvZi)
+        let drDaI = drDInvZi * s.dI
+        let drDbI = drDInvZi
         let drDaJ = -dJ
         let drDbJ = -1.0
         return (r, drDaI, drDbI, drDaJ, drDbJ)
