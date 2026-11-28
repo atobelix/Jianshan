@@ -65,6 +65,18 @@ public enum MetricScaleLockSolver {
         public let cxJ: Double
         public let cyJ: Double
         public let weight: Double
+
+        public init(
+            i: Int, j: Int, dI: Double, rayI: SIMD3<Double>,
+            rotIJ: simd_double3x3, transIJ: SIMD3<Double>,
+            fxJ: Double, fyJ: Double, cxJ: Double, cyJ: Double,
+            weight: Double
+        ) {
+            self.i = i; self.j = j; self.dI = dI; self.rayI = rayI
+            self.rotIJ = rotIJ; self.transIJ = transIJ
+            self.fxJ = fxJ; self.fyJ = fyJ; self.cxJ = cxJ; self.cyJ = cyJ
+            self.weight = weight
+        }
     }
 
     /// Stage 1A: Single-frame ridge-regularized Huber IRLS (`1/z = alpha * d + beta`, `beta` in m^-1).
