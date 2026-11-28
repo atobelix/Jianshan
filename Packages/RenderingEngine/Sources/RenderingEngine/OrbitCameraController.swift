@@ -3,11 +3,13 @@ import simd
 import SpatialFusionCore
 
 /// Surface-snapping orbit camera controller (RFC v2.0 §5.5.1, Review Item H):
+/// - `@MainActor`-isolated to match RealityKit/UIKit gesture & display-link threading.
 /// - Keeps the 3D model fixed at scale = 1 (zero scale pollution on raycasts/measurements).
-/// - Uses quaternion incremental rotation (allows smooth over-the-top inspection without gimbal lock).
-/// - On `.began` of single-finger orbit, snaps `pivot` depth directly onto the 3D mesh surface at screen center
-///   using `MeshBVH` so rotation always pivots naturally around the inspected object.
-/// - Dynamic `near` / `far` clipping planes prevent near-plane clipping when zooming into keyboard details.
+/// - Uses Arcball/Turntable blended quaternion incremental rotation so yaw stays upright near the horizon
+///   and never degenerates when inspecting straight over the top pole.
+/// - Supports smooth exponential angular-velocity inertia damping after finger lift.
+/// - Dynamic `near` / `far` clipping planes prevent near-plane clipping when zooming into fine details.
+@MainActor
 public final class OrbitCameraController {
     public private(set) var pivot: SIMD3<Float> = .zero
     public private(set) var distance: Float = 1.8
@@ -15,6 +17,9 @@ public final class OrbitCameraController {
     public private(set) var modelRadius: Float = 1.0
     public private(set) var modelCenter: SIMD3<Float> = .zero
     public var fovYRadians: Float = 55.0 * .pi / 180.0
+
+    /// Remaining screen-space orbit angular velocity (px/sec) for post-release inertia damping.
+    public private(set) var inertiaVelocity: SIMD2<Float> = .zero
 
     public init() {}
 
@@ -25,6 +30,7 @@ public final class OrbitCameraController {
         self.pivot = center
         self.distance = max(0.35, self.modelRadius * 2.15)
         self.orientation = simd_quatf(angle: -0.35, axis: SIMD3<Float>(1, 0, 0))
+        self.inertiaVelocity = .zero
     }
 
     public func reset() {
@@ -77,9 +83,10 @@ public final class OrbitCameraController {
         return (cameraPosition, dir)
     }
 
-    /// Called at `.began` of single-finger orbit: snaps `pivot` depth onto the 3D surface at screen center
-    /// while preserving exact camera position & orientation (zero jump).
+    /// Called at `.began` of single-finger orbit: cancels inertia and snaps `pivot` depth onto the 3D surface
+    /// at screen center while preserving exact camera position & orientation (zero jump).
     public func snapPivotDepthToSurface(bvh: MeshBVH?, aspect: Float) {
+        inertiaVelocity = .zero
         guard let bvh else { return }
         let ray = rayForNormalizedScreen(nx: 0, ny: 0, aspect: aspect)
         if let hit = bvh.raycast(origin: ray.origin, direction: ray.direction, maxDistance: max(20.0, distance * 4.0)) {
@@ -88,17 +95,60 @@ public final class OrbitCameraController {
         }
     }
 
-    /// Incremental quaternion orbit around `pivot` (allows smooth over-the-top inspection).
+    /// Incremental Arcball/Turntable blended quaternion orbit around `pivot`:
+    /// blends yaw axis between world-Y (turntable stability) and camera-local-up (pole freedom).
     public func orbit(deltaX: Float, deltaY: Float) {
         let sensitivity: Float = 0.0068
-        let yawQuat = simd_quatf(angle: -deltaX * sensitivity, axis: SIMD3<Float>(0, 1, 0))
-        let rightAxis = orientation.act(SIMD3<Float>(1, 0, 0))
-        let pitchQuat = simd_quatf(angle: -deltaY * sensitivity, axis: rightAxis)
+        let basis = cameraBasis
+        let worldUp = SIMD3<Float>(0, 1, 0)
+        // Smooth blend weight: 1.0 near horizon (turntable), smoothly shifts toward local up near top/bottom poles
+        let poleBlend = simd_clamp(abs(simd_dot(basis.up, worldUp)), 0.0, 1.0)
+        let signedWorldUp = simd_dot(basis.up, worldUp) >= 0 ? worldUp : -worldUp
+        let rawYawAxis = signedWorldUp * poleBlend + basis.up * (1.0 - poleBlend)
+        let yawAxis = simd_length(rawYawAxis) > 1e-5 ? simd_normalize(rawYawAxis) : basis.up
+
+        let yawQuat = simd_quatf(angle: -deltaX * sensitivity, axis: yawAxis)
+        let pitchQuat = simd_quatf(angle: -deltaY * sensitivity, axis: basis.right)
         orientation = simd_normalize(yawQuat * pitchQuat * orientation)
+    }
+
+    /// Records gesture release velocity (px/sec) to drive smooth post-release orbit inertia.
+    public func endOrbit(velocityX: Float, velocityY: Float) {
+        let maxSpeed: Float = 2400.0
+        let v = SIMD2<Float>(velocityX, velocityY)
+        let speed = simd_length(v)
+        if speed < 40.0 {
+            inertiaVelocity = .zero
+        } else {
+            inertiaVelocity = speed > maxSpeed ? (v * (maxSpeed / speed)) : v
+        }
+    }
+
+    public func cancelInertia() {
+        inertiaVelocity = .zero
+    }
+
+    /// Advances inertia damping by `dt` seconds. Returns `true` while inertia is still active.
+    @discardableResult
+    public func stepInertia(dt: Float) -> Bool {
+        let speed = simd_length(inertiaVelocity)
+        guard speed > 2.0, dt > 0, dt < 0.25 else {
+            inertiaVelocity = .zero
+            return false
+        }
+        orbit(deltaX: inertiaVelocity.x * dt, deltaY: inertiaVelocity.y * dt)
+        let decay = exp(-7.5 * dt)
+        inertiaVelocity *= decay
+        if simd_length(inertiaVelocity) <= 2.0 {
+            inertiaVelocity = .zero
+            return false
+        }
+        return true
     }
 
     /// Two-finger pan along camera right/up vectors, proportional to `distance`, clamped inside safe sphere.
     public func pan(deltaX: Float, deltaY: Float, viewportHeight: Float) {
+        inertiaVelocity = .zero
         let worldPerPx = (2.0 * distance * tan(fovYRadians * 0.5)) / max(viewportHeight, 1.0)
         let basis = cameraBasis
         pivot -= basis.right * (deltaX * worldPerPx)
@@ -108,6 +158,7 @@ public final class OrbitCameraController {
 
     /// Two-finger focal-point pinch zoom: keeps the world point under the fingers anchored on screen.
     public func zoom(scaleFactor: Float, focalNX: Float, focalNY: Float, aspect: Float) {
+        inertiaVelocity = .zero
         let clamped = simd_clamp(scaleFactor, 0.72, 1.38)
         let oldDist = distance
         let newDist = simd_clamp(oldDist / clamped, max(0.05, modelRadius * 0.12), modelRadius * 5.0)
@@ -115,13 +166,15 @@ public final class OrbitCameraController {
 
         let tanHalf = tan(fovYRadians * 0.5)
         let basis = cameraBasis
-        let focalOffset = basis.right * (focalNX * tanHalf * aspect) + basis.up * (focalNY * tanHalf)
+        let safeAspect = max(aspect, 0.2)
+        let focalOffset = basis.right * (focalNX * tanHalf * safeAspect) + basis.up * (focalNY * tanHalf)
         pivot += focalOffset * deltaDist
         distance = newDist
         clampPivot()
     }
 
     public func focus(on worldPoint: SIMD3<Float>) {
+        inertiaVelocity = .zero
         pivot = worldPoint
         clampPivot()
     }

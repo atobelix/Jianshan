@@ -38,6 +38,9 @@ public final class TerrainSceneController {
     private let meshIO = TerrainMeshIO()
 
     private let orbitCamera = OrbitCameraController()
+    private var inertiaDisplayLink: CADisplayLink?
+    private var inertiaProxy: DisplayLinkProxy?
+    private var lastInertiaTimestamp: CFTimeInterval = 0
     private var meshBVH: MeshBVH?
     private var meshCenterOffset: SIMD3<Float> = .zero
     private var hasInitializedCameraFit = false
@@ -386,6 +389,8 @@ public final class TerrainSceneController {
     }
 
     public func beginOrbit() {
+        stopInertiaLoop()
+        orbitCamera.cancelInertia()
         let aspect = Float((arView?.bounds.width ?? 390) / max(1, arView?.bounds.height ?? 844))
         // Snap orbit pivot depth onto the 3D surface at screen center (in shifted local coordinates)
         if let bvh = meshBVH {
@@ -401,22 +406,63 @@ public final class TerrainSceneController {
         applyCameraTransform()
     }
 
+    public func endOrbit(velocityX: Float, velocityY: Float) {
+        orbitCamera.endOrbit(velocityX: velocityX, velocityY: velocityY)
+        if simd_length(orbitCamera.inertiaVelocity) > 2.0 {
+            startInertiaLoop()
+        }
+    }
+
     /// Zooms around the user's two-finger screen focal point (`focalX`, `focalY` in [-1, +1]).
     public func zoom(scaleFactor: Float, focalX: Float = 0, focalY: Float = 0) {
+        stopInertiaLoop()
         let aspect = Float((arView?.bounds.width ?? 390) / max(1, arView?.bounds.height ?? 844))
         orbitCamera.zoom(scaleFactor: scaleFactor, focalNX: focalX, focalNY: focalY, aspect: aspect)
         applyCameraTransform()
     }
 
     public func pan(deltaX: Float, deltaY: Float) {
+        stopInertiaLoop()
         let viewH = Float(arView?.bounds.height ?? 844)
         orbitCamera.pan(deltaX: deltaX, deltaY: deltaY, viewportHeight: viewH)
         applyCameraTransform()
     }
 
     public func resetCamera() {
+        stopInertiaLoop()
         orbitCamera.reset()
         applyCameraTransform()
+    }
+
+    private func startInertiaLoop() {
+        stopInertiaLoop()
+        lastInertiaTimestamp = CACurrentMediaTime()
+        let proxy = DisplayLinkProxy { [weak self] link in
+            Task { @MainActor [weak self] in
+                self?.handleInertiaTick(link)
+            }
+        }
+        let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        inertiaProxy = proxy
+        inertiaDisplayLink = link
+    }
+
+    private func stopInertiaLoop() {
+        inertiaDisplayLink?.invalidate()
+        inertiaDisplayLink = nil
+        inertiaProxy = nil
+    }
+
+    private func handleInertiaTick(_ link: CADisplayLink) {
+        let now = link.timestamp
+        let dt = Float(max(0.0, min(0.05, now - lastInertiaTimestamp)))
+        lastInertiaTimestamp = now
+        if orbitCamera.stepInertia(dt: dt) {
+            applyCameraTransform()
+        } else {
+            stopInertiaLoop()
+        }
     }
 
     public func renderControlPointPins(_ points: [ControlPoint]) {
@@ -589,5 +635,15 @@ public final class TerrainSceneController {
             return nil
         }
         return try? TextureResource.generate(from: cgImage, options: .init(semantic: .color))
+    }
+}
+
+private final class DisplayLinkProxy: NSObject {
+    private let handler: (CADisplayLink) -> Void
+    init(handler: @escaping (CADisplayLink) -> Void) {
+        self.handler = handler
+    }
+    @objc func tick(_ link: CADisplayLink) {
+        handler(link)
     }
 }

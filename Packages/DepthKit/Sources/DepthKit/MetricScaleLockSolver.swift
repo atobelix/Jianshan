@@ -131,8 +131,8 @@ public enum MetricScaleLockSolver {
         priors: ScalePriorBundle,
         maxFramesForJointSolve: Int = 64
     ) -> ScaleLockSolution {
-        let count = min(frames.count, maxFramesForJointSolve)
-        guard count > 0 else {
+        let totalCount = frames.count
+        guard totalCount > 0 else {
             return ScaleLockSolution(
                 params: [],
                 confidenceTier: .tierD,
@@ -144,24 +144,39 @@ public enum MetricScaleLockSolver {
             )
         }
 
-        // 1. Collect per-frame anchor pairs from baseline-weighted ARKit stable anchors
+        // Uniformly subsample frames when totalCount > maxFramesForJointSolve (preserves full trajectory coverage)
+        let sampledIndices: [Int]
+        if totalCount <= maxFramesForJointSolve {
+            sampledIndices = Array(0..<totalCount)
+        } else {
+            let cap = max(2, maxFramesForJointSolve)
+            sampledIndices = (0..<cap).map { i in
+                min(totalCount - 1, Int((Double(i) * Double(totalCount - 1) / Double(cap - 1)).rounded()))
+            }
+        }
+        let sampledFrames = sampledIndices.map { frames[$0] }
+        let count = sampledFrames.count
+
+        // 1. Collect per-frame anchor pairs from baseline-weighted ARKit stable anchors (full Double projection)
         var framePairs: [[(rel: Double, invZ: Double, weight: Double)]] = Array(repeating: [], count: count)
         var totalGoodAnchors = 0
+        var seenAnchorIDs = Set<UInt64>()
 
         for k in 0..<count {
-            let f = frames[k]
+            let f = sampledFrames[k]
             let w = f.disparity.width, h = f.disparity.height
             var pairs: [(rel: Double, invZ: Double, weight: Double)] = []
             for anchor in priors.anchors where anchor.position.count == 3 {
                 let camH = f.worldToCam * SIMD4<Float>(Float(anchor.position[0]), Float(anchor.position[1]), Float(anchor.position[2]), 1.0)
                 let zM = Double(-camH.z)
                 guard zM > 0.22 && zM < 8.0 else { continue }
-                let u = Double(camH.x * f.fx / Float(zM) + f.cx)
-                let v = Double(-camH.y * f.fy / Float(zM) + f.cy)
-                guard u >= 2 && u < Double(w - 2) && v >= 2 && v < Double(h - 2) else { continue }
+                let u = Double(camH.x) * Double(f.fx) / zM + Double(f.cx)
+                let v = -Double(camH.y) * Double(f.fy) / zM + Double(f.cy)
+                guard u >= 2.0 && u < Double(w - 2) && v >= 2.0 && v < Double(h - 2) else { continue }
                 let dRel = Double(sampleBilinear(f.disparity, u: Float(u), v: Float(v)))
                 if dRel.isFinite && dRel > 1e-4 {
                     pairs.append((dRel, 1.0 / zM, Double(max(0.1, anchor.weight))))
+                    seenAnchorIDs.insert(anchor.id)
                 }
             }
             framePairs[k] = pairs
@@ -188,14 +203,15 @@ public enum MetricScaleLockSolver {
             params[k] = nearest
         }
 
-        // 3. Build cross-frame overlap samples for Stage 1B nonlinear LM
+        // 3. Build cross-frame overlap samples for Stage 1B nonlinear LM (co-visibility > 35% gate + high-gradient selection)
         var crossSamples: [CrossFrameSample] = []
         for i in 0..<count {
-            let fi = frames[i]
+            let fi = sampledFrames[i]
             let wi = fi.disparity.width, hi = fi.disparity.height
+            let (ai0, bi0) = params[i]
             let neighbors = [i - 2, i - 1, i + 1, i + 2].filter { $0 >= 0 && $0 < count && $0 != i }
             for j in neighbors {
-                let fj = frames[j]
+                let fj = sampledFrames[j]
                 let relMat = fj.worldToCam * fi.camToWorld
                 let baseline = simd_length(SIMD3<Float>(relMat.columns.3.x, relMat.columns.3.y, relMat.columns.3.z))
                 guard baseline >= 0.03 && baseline <= 1.8 else { continue }
@@ -206,16 +222,58 @@ public enum MetricScaleLockSolver {
                 ))
                 let transIJ = SIMD3<Double>(Double(relMat.columns.3.x), Double(relMat.columns.3.y), Double(relMat.columns.3.z))
 
-                let stepX = max(1, wi / 8)
-                let stepY = max(1, hi / 8)
-                for py in stride(from: stepY, to: hi - stepY, by: stepY) {
-                    for px in stride(from: stepX, to: wi - stepX, by: stepX) {
-                        let dI = Double(fi.disparity.values[py * wi + px])
+                let stepX = max(2, wi / 8)
+                let stepY = max(2, hi / 8)
+                var pairCandidates: [CrossFrameSample] = []
+                var tested = 0
+                var covisible = 0
+
+                for ty in stride(from: stepY, to: hi - stepY, by: stepY) {
+                    for tx in stride(from: stepX, to: wi - stepX, by: stepX) {
+                        // Pick highest non-edge disparity gradient pixel inside each local tile
+                        var bestX = tx, bestY = ty
+                        var bestGrad: Float = -1.0
+                        let yLo = max(1, ty - stepY / 2), yHi = min(hi - 2, ty + stepY / 2)
+                        let xLo = max(1, tx - stepX / 2), xHi = min(wi - 2, tx + stepX / 2)
+                        let subStep = max(1, min(stepX, stepY) / 4)
+                        for py in stride(from: yLo, through: yHi, by: subStep) {
+                            for px in stride(from: xLo, through: xHi, by: subStep) {
+                                let dC = fi.disparity.values[py * wi + px]
+                                guard dC.isFinite && dC > 1e-4 else { continue }
+                                let gx = abs(fi.disparity.values[py * wi + (px + 1)] - fi.disparity.values[py * wi + (px - 1)])
+                                let gy = abs(fi.disparity.values[(py + 1) * wi + px] - fi.disparity.values[(py - 1) * wi + px])
+                                let grad = gx + gy
+                                // Reject sharp depth discontinuities (flying edges) while preferring textured slopes
+                                if grad < dC * 0.25 && grad > bestGrad {
+                                    bestGrad = grad
+                                    bestX = px
+                                    bestY = py
+                                }
+                            }
+                        }
+
+                        let dI = Double(fi.disparity.values[bestY * wi + bestX])
                         guard dI.isFinite && dI > 1e-4 else { continue }
-                        let rx = (Double(px) - Double(fi.cx)) / Double(fi.fx)
-                        let ry = -(Double(py) - Double(fi.cy)) / Double(fi.fy)
+                        tested += 1
+
+                        let rx = (Double(bestX) - Double(fi.cx)) / Double(fi.fx)
+                        let ry = -(Double(bestY) - Double(fi.cy)) / Double(fi.fy)
                         let rayI = SIMD3<Double>(rx, ry, -1.0)
-                        crossSamples.append(CrossFrameSample(
+                        let invZi = ai0 * dI + bi0
+                        if invZi > 0.12 && invZi < 4.5 {
+                            let pCamJ = rotIJ * (rayI / invZi) + transIJ
+                            let zJ = -pCamJ.z
+                            if zJ > 0.22 && zJ < 8.0 {
+                                let uJ = pCamJ.x * Double(fj.fx) / zJ + Double(fj.cx)
+                                let vJ = -pCamJ.y * Double(fj.fy) / zJ + Double(fj.cy)
+                                if uJ >= 1.5 && uJ < Double(fj.disparity.width - 2) &&
+                                   vJ >= 1.5 && vJ < Double(fj.disparity.height - 2) {
+                                    covisible += 1
+                                }
+                            }
+                        }
+
+                        pairCandidates.append(CrossFrameSample(
                             i: i, j: j, dI: dI, rayI: rayI,
                             rotIJ: rotIJ, transIJ: transIJ,
                             fxJ: Double(fj.fx), fyJ: Double(fj.fy), cxJ: Double(fj.cx), cyJ: Double(fj.cy),
@@ -223,24 +281,36 @@ public enum MetricScaleLockSolver {
                         ))
                     }
                 }
+
+                // Co-visibility overlap > 35% gate (prevents noisy grazing-angle constraints)
+                if tested > 0 && (Double(covisible) / Double(tested)) >= 0.35 {
+                    crossSamples.append(contentsOf: pairCandidates)
+                }
             }
         }
 
         // 4. Stage 1B: True Nonlinear Levenberg-Marquardt over 2K <= 128 variables
-        let dim = count * 2
-        let initObj = evaluateObjective(params: params, frames: frames, framePairs: framePairs, crossSamples: crossSamples)
+        let initObj = evaluateObjective(params: params, frames: sampledFrames, framePairs: framePairs, crossSamples: crossSamples)
         var currentObj = initObj
         var mu = 1e-2
         var lmIters = 0
+        var solveRetries = 0
 
-        for iter in 0..<6 {
+        for iter in 0..<8 {
             guard let step = computeLMNormalEquationStep(
                 params: params,
-                frames: frames,
+                frames: sampledFrames,
                 framePairs: framePairs,
                 crossSamples: crossSamples,
                 dampingMu: mu
-            ) else { break }
+            ) else {
+                // On Cholesky (sposv_) failure, escalate diagonal damping and retry instead of aborting immediately
+                solveRetries += 1
+                mu = min(1e6, mu * 10.0)
+                if solveRetries >= 3 { break }
+                continue
+            }
+            solveRetries = 0
 
             var candidate = params
             var maxDelta = 0.0
@@ -251,7 +321,7 @@ public enum MetricScaleLockSolver {
                 candidate[k].beta = min(max(params[k].beta + db, -0.35), 0.50)
                 maxDelta = max(maxDelta, max(abs(da), abs(db)))
             }
-            let candObj = evaluateObjective(params: candidate, frames: frames, framePairs: framePairs, crossSamples: crossSamples)
+            let candObj = evaluateObjective(params: candidate, frames: sampledFrames, framePairs: framePairs, crossSamples: crossSamples)
             if candObj < currentObj {
                 params = candidate
                 currentObj = candObj
@@ -264,6 +334,8 @@ public enum MetricScaleLockSolver {
         }
 
         // 5. Optional AprilTag global metric scale lock (Tier A override)
+        // Convention: `estimatedScaleFactor = trueTagSize / observedTagSize` (metric correction multiplier).
+        // Because `z_true = z_est * factor`, inverse depth satisfies `1 / z_true = (alpha * d + beta) / factor`.
         var aprilTagFactor = 1.0
         if !priors.aprilTagObservations.isEmpty {
             let validFactors = priors.aprilTagObservations.map(\.estimatedScaleFactor).filter { $0 > 0.25 && $0 < 4.0 }.sorted()
@@ -293,24 +365,48 @@ public enum MetricScaleLockSolver {
             }
             errs.sort()
             let med = errs.isEmpty ? -1.0 : errs[errs.count / 2]
-            csv += String(format: "%d,%.6f,%.6f,%d,%.5f\n", frames[k].frameIndex, a, b, framePairs[k].count, med)
+            csv += String(format: "%d,%.6f,%.6f,%d,%.5f\n", sampledFrames[k].frameIndex, a, b, framePairs[k].count, med)
         }
         let rms = errCount > 0 ? sqrt(sqErrSum / Double(errCount)) : 0.25
 
         let tier: ScaleConfidenceTier
         if priors.hasLiDARDepth || !priors.aprilTagObservations.isEmpty {
             tier = .tierA
-        } else if priors.anchors.count >= 25 && totalGoodAnchors >= count * 6 && rms <= 0.08 {
+        } else if seenAnchorIDs.count >= 25 && totalGoodAnchors >= count * 6 && rms <= 0.08 {
             tier = .tierB
-        } else if !priors.horizontalPlaneHeights.isEmpty || priors.anchors.count >= 8 {
+        } else if !priors.horizontalPlaneHeights.isEmpty || seenAnchorIDs.count >= 8 {
             tier = .tierC
         } else {
             tier = .tierD
         }
 
-        _ = dim
+        // Expand solved params back to full `frames.count` via nearest/linear interpolation if subsampled
+        let fullParams: [(alpha: Double, beta: Double)]
+        if totalCount == count {
+            fullParams = params
+        } else {
+            var expanded = [(alpha: Double, beta: Double)](repeating: params[0], count: totalCount)
+            var sPtr = 0
+            for idx in 0..<totalCount {
+                while sPtr + 1 < sampledIndices.count && sampledIndices[sPtr + 1] <= idx {
+                    sPtr += 1
+                }
+                if sPtr + 1 < sampledIndices.count && sampledIndices[sPtr] < idx {
+                    let i0 = sampledIndices[sPtr], i1 = sampledIndices[sPtr + 1]
+                    let t = Double(idx - i0) / Double(max(1, i1 - i0))
+                    expanded[idx] = (
+                        alpha: params[sPtr].alpha * (1.0 - t) + params[sPtr + 1].alpha * t,
+                        beta: params[sPtr].beta * (1.0 - t) + params[sPtr + 1].beta * t
+                    )
+                } else {
+                    expanded[idx] = params[sPtr]
+                }
+            }
+            fullParams = expanded
+        }
+
         return ScaleLockSolution(
-            params: params,
+            params: fullParams,
             confidenceTier: tier,
             verificationRMSMeters: rms,
             initialObjective: initObj,
@@ -385,8 +481,8 @@ public enum MetricScaleLockSolver {
 
         let duJdInvZi = s.fxJ * (zJ * dpJ.x - pCamJ.x * dzJ) / zJSq
         let dvJdInvZi = -s.fyJ * (zJ * dpJ.y - pCamJ.y * dzJ) / zJSq
-        let dDdu = 0.5 * Double(sampleBilinear(dispJ, u: Float(uJ + 0.5), v: Float(vJ)) - sampleBilinear(dispJ, u: Float(uJ - 0.5), v: Float(vJ))) * 2.0
-        let dDdv = 0.5 * Double(sampleBilinear(dispJ, u: Float(uJ), v: Float(vJ + 0.5)) - sampleBilinear(dispJ, u: Float(uJ), v: Float(vJ - 0.5))) * 2.0
+        let dDdu = Double(sampleBilinear(dispJ, u: Float(uJ + 0.5), v: Float(vJ)) - sampleBilinear(dispJ, u: Float(uJ - 0.5), v: Float(vJ)))
+        let dDdv = Double(sampleBilinear(dispJ, u: Float(uJ), v: Float(vJ + 0.5)) - sampleBilinear(dispJ, u: Float(uJ), v: Float(vJ - 0.5)))
 
         let drDInvZi = dInvZJdInvZi - aj * (dDdu * duJdInvZi + dDdv * dvJdInvZi)
         let drDaI = drDInvZi * s.dI

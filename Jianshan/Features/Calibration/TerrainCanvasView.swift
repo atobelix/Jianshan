@@ -79,12 +79,19 @@ struct TerrainCanvasView: UIViewRepresentable {
 
         @MainActor @objc func handleOrbit(_ gesture: UIPanGestureRecognizer) {
             guard let view = gesture.view else { return }
-            if gesture.state == .began {
+            switch gesture.state {
+            case .began:
                 controller.beginOrbit()
+            case .changed:
+                let delta = gesture.translation(in: view)
+                controller.orbit(deltaX: Float(delta.x), deltaY: Float(delta.y))
+                gesture.setTranslation(.zero, in: view)
+            case .ended, .cancelled:
+                let v = gesture.velocity(in: view)
+                controller.endOrbit(velocityX: Float(v.x), velocityY: Float(v.y))
+            default:
+                break
             }
-            let delta = gesture.translation(in: view)
-            controller.orbit(deltaX: Float(delta.x), deltaY: Float(delta.y))
-            gesture.setTranslation(.zero, in: view)
         }
 
         @MainActor @objc func handlePan(_ gesture: UIPanGestureRecognizer) {

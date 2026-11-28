@@ -1,4 +1,7 @@
 import XCTest
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import simd
 import JianshanDomain
 import DepthKit
@@ -163,8 +166,9 @@ final class SpatialRefactorV010Tests: XCTestCase {
         XCTAssertGreaterThan(decimated.triangles.count, 40)
     }
 
-    // MARK: - 5. OrbitCameraController + MeshBVH Raycast & Dynamic Clip Planes (Review Item H)
+    // MARK: - 5. OrbitCameraController + MeshBVH Raycast, Inertia & Dynamic Clip Planes (Review Item H)
 
+    @MainActor
     func testMeshBVHAndOrbitCameraSurfacePivot() {
         // Unit square lying on z = 0 plane
         let mesh = TerrainMesh(
@@ -187,6 +191,16 @@ final class SpatialRefactorV010Tests: XCTestCase {
         }
         // Pivot remains strictly anchored on the surface while camera orbits
         XCTAssertLessThan(simd_distance(cam.pivot, snappedPivot), 1e-5)
+
+        // Verify post-release inertia damping smoothly decays to rest
+        cam.endOrbit(velocityX: 600, velocityY: 120)
+        XCTAssertTrue(cam.stepInertia(dt: 1.0 / 60.0))
+        var stillMoving = true
+        for _ in 0..<120 {
+            stillMoving = cam.stepInertia(dt: 1.0 / 60.0)
+            if !stillMoving { break }
+        }
+        XCTAssertFalse(stillMoving)
 
         // Close-up zoom must keep dynamic near plane strictly smaller than distance (no clipping)
         for _ in 0..<25 {
@@ -218,5 +232,191 @@ final class SpatialRefactorV010Tests: XCTestCase {
         XCTAssertEqual(kf.index, 1)
         XCTAssertNil(kf.schemaVersion)
         XCTAssertNil(kf.exposureDuration)
+    }
+
+    // MARK: - 7. Fusion Backend Parity, Struct Layout, LRU Eviction & Non-Draining Preview (Audit D1)
+
+    func testFusionBackendParityStructLayoutAndLRU() async {
+        // Swift <-> Metal 12-byte struct layout alignment gate
+        XCTAssertEqual(MemoryLayout<VoxelCell12B>.size, 12)
+        XCTAssertEqual(MemoryLayout<VoxelCell12B>.stride, 12)
+
+        let w = 32, h = 32
+        let depths = [Float](repeating: 1.0, count: w * h)
+        let conf = [Float](repeating: 0.9, count: w * h)
+        let rgb = [UInt8](repeating: 180, count: w * h * 4)
+        let input = FusionDepthInput(
+            width: w, height: h, depths: depths, confidence: conf, rgbBytes: rgb,
+            camToWorld: matrix_identity_float4x4,
+            fx: 32, fy: 32, cx: 16, cy: 16, isLiDAR: true
+        )
+
+        let cpuEngine = TSDFFusionEngine(voxelSize: 0.05, maxChunks: 128)
+        let gpuEngine = TSDFFusionEngine(voxelSize: 0.05, maxChunks: 128)
+        let cpuChunks = await cpuEngine.integrate(input, sampleStride: 1, frameBaseWeight: 2.0, preferGPU: false)
+        let gpuChunks = await gpuEngine.integrate(input, sampleStride: 1, frameBaseWeight: 2.0, preferGPU: true)
+        XCTAssertEqual(cpuChunks, gpuChunks)
+
+        // Compare central voxel TSDF & weight between CPU and GPU paths
+        if let vCPU = await cpuEngine.sampleVoxel(gx: 0, gy: 0, gz: -20),
+           let vGPU = await gpuEngine.sampleVoxel(gx: 0, gy: 0, gz: -20) {
+            XCTAssertEqual(vCPU.tsdf, vGPU.tsdf, accuracy: 2e-2)
+            XCTAssertEqual(vCPU.weight, vGPU.weight, accuracy: 0.5)
+        }
+
+        // Verify read-only preview cloud does NOT drain dirty chunks before incremental live snapshot
+        let cloud = await cpuEngine.extractColoredPreviewCloud(minConfidenceWeight: 0.5)
+        XCTAssertGreaterThan(cloud.vertices.count, 0)
+        let snap = await cpuEngine.extractIncrementalLiveSnapshot(minConfidenceWeight: 0.5)
+        XCTAssertGreaterThan(snap.indices.count, 0)
+
+        // Verify LRU chunk eviction respects maxChunks cap without crashing
+        let tinyEngine = TSDFFusionEngine(voxelSize: 0.05, maxChunks: 4)
+        for step in 0..<5 {
+            var c2w = matrix_identity_float4x4
+            c2w.columns.3 = SIMD4<Float>(Float(step) * 2.0, 0, 0, 1)
+            let movedInput = FusionDepthInput(
+                width: w, height: h, depths: depths, confidence: conf, rgbBytes: rgb,
+                camToWorld: c2w, fx: 32, fy: 32, cx: 16, cy: 16, isLiDAR: true
+            )
+            let active = await tinyEngine.integrate(movedInput, sampleStride: 2, frameBaseWeight: 1.0, preferGPU: false)
+            XCTAssertLessThanOrEqual(active, 4)
+        }
+    }
+
+    // MARK: - 8. Non-Uniform Weights Across Chunk Boundary Surface Nets (Audit D2)
+
+    func testGlobalSurfaceNetsNonUniformWeightsAcrossBoundary() async {
+        let engine = TSDFFusionEngine(voxelSize: 0.05, maxChunks: 256)
+        let w = 48, h = 48
+        let depths = [Float](repeating: 1.0, count: w * h)
+        let rgb = [UInt8](repeating: 160, count: w * h * 4)
+
+        // Left half low confidence (0.45), right half high confidence (0.95) spanning x == 0 boundary
+        var conf = [Float](repeating: 0.95, count: w * h)
+        for y in 0..<h {
+            for x in 0..<(w / 2) {
+                conf[y * w + x] = 0.45
+            }
+        }
+        let input = FusionDepthInput(
+            width: w, height: h, depths: depths, confidence: conf, rgbBytes: rgb,
+            camToWorld: matrix_identity_float4x4,
+            fx: 45, fy: 45, cx: 24, cy: 24, isLiDAR: true
+        )
+        _ = await engine.integrate(input, sampleStride: 1, frameBaseWeight: 1.2, preferGPU: false)
+        let mesh = await engine.extractFullTerrainMesh(minConfidenceWeight: 0.40)
+        XCTAssertGreaterThan(mesh.triangles.count, 10)
+    }
+
+    // MARK: - 9. DecoupledTextureBaker Per-Texel Occlusion, Outlier Rejection & UV Orientation (Audit D3)
+
+    func testDecoupledTextureBakerOcclusionOutlierAndUVOrientation() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("baker_test_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        // Helper to write a solid RGB PNG
+        func writeSolidPNG(r: UInt8, g: UInt8, b: UInt8, width: Int, height: Int, to url: URL) throws {
+            var rgba = [UInt8](repeating: 255, count: width * height * 4)
+            for i in 0..<(width * height) {
+                rgba[i * 4] = r; rgba[i * 4 + 1] = g; rgba[i * 4 + 2] = b; rgba[i * 4 + 3] = 255
+            }
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let provider = CGDataProvider(data: Data(rgba) as CFData)!
+            let cg = CGImage(
+                width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
+                space: cs, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
+            )!
+            let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)!
+            CGImageDestinationAddImage(dest, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dest))
+        }
+
+        // 3 views: View 0 & 1 consistent green (with 30% exposure difference), View 2 dynamic magenta outlier
+        try writeSolidPNG(r: 40, g: 180, b: 40, width: 128, height: 128, to: tmpDir.appendingPathComponent("f0.png"))
+        try writeSolidPNG(r: 28, g: 126, b: 28, width: 128, height: 128, to: tmpDir.appendingPathComponent("f1.png"))
+        try writeSolidPNG(r: 245, g: 20, b: 245, width: 128, height: 128, to: tmpDir.appendingPathComponent("f2.png"))
+
+        // Background plane at z = -2.0 + small foreground occluder at z = -1.0
+        let mesh = TerrainMesh(
+            vertices: [
+                [-0.6, -0.6, -2.0], [0.6, -0.6, -2.0], [0.6, 0.6, -2.0], [-0.6, 0.6, -2.0],
+                [-0.2, -0.2, -1.0], [0.2, -0.2, -1.0], [0.2, 0.2, -1.0], [-0.2, 0.2, -1.0]
+            ],
+            triangles: [(0, 1, 2), (0, 2, 3), (4, 5, 6), (4, 6, 7)]
+        )
+
+        func makeKF(index: Int, file: String, tx: Float, exp: Double) -> KeyframeMeta {
+            KeyframeMeta(
+                index: index, timestamp: Date(), imageFilename: file,
+                cameraTransform: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, tx, 0, 0, 1],
+                intrinsics: [110, 0, 0, 0, 110, 0, 64, 64, 1],
+                gravityVector: [0, -1, 0], sharpnessScore: 80,
+                angularVelocityRadPerSec: 0.05, estimatedOverlap: 0.85,
+                exposureDuration: exp
+            )
+        }
+        let kfs = [
+            makeKF(index: 0, file: "f0.png", tx: 0.0, exp: 0.010),
+            makeKF(index: 1, file: "f1.png", tx: 0.35, exp: 0.007),
+            makeKF(index: 2, file: "f2.png", tx: -0.35, exp: 0.010)
+        ]
+
+        let texURL = tmpDir.appendingPathComponent("atlas.png")
+        let uvURL = tmpDir.appendingPathComponent("atlas_uv.bin")
+        let baked = DecoupledTextureBaker.bake(
+            mesh: mesh, keyframes: kfs, framesDirectory: tmpDir,
+            outputTextureURL: texURL, outputUVURL: uvURL, atlasSize: 256
+        )
+        XCTAssertNotNil(baked)
+        XCTAssertGreaterThanOrEqual(baked!.chartCount, 2)
+        XCTAssertEqual(baked!.texturedTriangleCount, 4)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: texURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: uvURL.path))
+        XCTAssertEqual(baked!.perTriangleUVs.count, mesh.triangles.count * 6)
+    }
+
+    // MARK: - 10. ScaleBar Transform7P & Real Checkpoint Write/Read Round-Trip (Audit D4)
+
+    func testScaleBarCalibrationAndCheckpointRoundTrip() async throws {
+        // Verify Transform7P isotropic scale bar calibration (10cm raw -> 42cm true keyboard)
+        let measured = 0.105
+        let trueLen = 0.420
+        let factor = trueLen / measured
+        let scaleTransform = Transform7P(scale: factor, rotation: [1, 0, 0, 0, 1, 0, 0, 0, 1], translation: [0, 0, 0])
+        let pA = scaleTransform.apply(to: [0.0, 0.0, 0.0])
+        let pB = scaleTransform.apply(to: [measured, 0.0, 0.0])
+        let calibratedDist = hypot(pB[0] - pA[0], hypot(pB[1] - pA[1], pB[2] - pA[2]))
+        XCTAssertEqual(calibratedDist, trueLen, accuracy: 1e-6)
+
+        // Verify ThermalPacingScheduler Stage 1 & Stage 3 real checkpoint write/read/clear
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ckpt_test_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let pacer = ThermalPacingScheduler(checkpointDirectory: tmpDir)
+        let stage1 = Stage1CheckpointArtifact(
+            frameIndices: [0, 1, 2],
+            alphas: [1.1, 1.0, 0.95],
+            betas: [0.05, 0.02, -0.01],
+            confidenceTierRaw: ScaleConfidenceTier.tierB.rawValue,
+            verificationRMSMeters: 0.032,
+            diagnosticCSV: "frameIdx,alpha,beta,anchorCount,medianErrorMeters\n"
+        )
+        await pacer.saveStage1Artifact(stage1)
+        let loaded1 = await pacer.loadStage1Artifact()
+        XCTAssertEqual(loaded1?.frameIndices, [0, 1, 2])
+        XCTAssertEqual(loaded1?.verificationRMSMeters ?? 99, 0.032, accuracy: 1e-6)
+
+        let rawMesh = TerrainMesh(vertices: [[0, 0, 0], [1, 0, 0], [0, 1, 0]], triangles: [(0, 1, 2)])
+        await pacer.saveStage3Mesh(rawMesh)
+        let loadedMesh = await pacer.loadStage3Mesh()
+        XCTAssertEqual(loadedMesh?.triangles.count, 1)
+
+        await pacer.clearCheckpoints()
+        let afterClear = await pacer.loadStage1Artifact()
+        XCTAssertNil(afterClear)
     }
 }

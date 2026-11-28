@@ -40,10 +40,12 @@ fragment float4 live_camera_fragment(
     texture2d<float, access::sample> cbcrTex [[texture(1)]]
 ) {
     constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-    float y = yTex.sample(s, in.texCoord).r;
-    float2 cbcr = cbcrTex.sample(s, in.texCoord).rg - float2(0.5, 0.5);
+    float yRaw = yTex.sample(s, in.texCoord).r;
+    float2 cbcrRaw = cbcrTex.sample(s, in.texCoord).rg;
 
-    // BT.601 full-range YCbCr -> RGB
+    // ARKit BT.601 video-range (Y: 16..235, CbCr: 16..240) -> RGB
+    float y = (yRaw - (16.0 / 255.0)) * (255.0 / 219.0);
+    float2 cbcr = (cbcrRaw - float2(0.5, 0.5)) * (255.0 / 224.0);
     float r = y + 1.402 * cbcr.y;
     float g = y - 0.344136 * cbcr.x - 0.714136 * cbcr.y;
     float b = y + 1.772 * cbcr.x;
