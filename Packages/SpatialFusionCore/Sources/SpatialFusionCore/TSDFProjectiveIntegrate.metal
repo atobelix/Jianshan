@@ -147,9 +147,9 @@ kernel void tsdf_integrate_chunks_v2(
     float effCos = max(cosInc, 0.35f);
     float obsW = p.frameBaseWeight * pixelConf * effCos * invVarW;
 
-    // 4. Confidence-gated low-weight free-space carving
+    // 4. Gentle free-space carving to erase drifted foreground ghost layers without punching through surfaces
     if (sdf > trunc) {
-        if (pixelConf < 0.72f) return;
+        if (pixelConf < 0.45f) return;
         obsW *= p.carveWeightScale;
     }
 

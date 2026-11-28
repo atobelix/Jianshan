@@ -52,7 +52,7 @@ public actor OnlineScaleTracker {
 
         let alpha = (targetY90 - targetY10) / (d90 - d10)
         let beta = targetY10 - alpha * d10
-        guard alpha.isFinite, beta.isFinite, alpha > 1e-5, beta >= -0.45, beta <= 0.60 else {
+        guard alpha.isFinite, beta.isFinite, alpha > 1e-5, beta >= -2.5, beta <= 2.5 else {
             return raw
         }
         return (alpha, beta)

@@ -82,7 +82,7 @@ public enum MetricScaleLockSolver {
     /// Stage 1A: Single-frame ridge-regularized Huber IRLS (`1/z = alpha * d + beta`, `beta` in m^-1).
     public static func solveSingleFrameRegularizedHuber(
         pairs: [(rel: Double, invZ: Double, weight: Double)],
-        lambdaBeta: Double = 0.02,
+        lambdaBeta: Double = 0.002,
         huberDelta: Double = 0.08
     ) -> (alpha: Double, beta: Double)? {
         guard pairs.count >= 4 else { return nil }
@@ -114,7 +114,7 @@ public enum MetricScaleLockSolver {
             let nextB = (-a01 * sDY + a00 * sY) / det
             guard nextA.isFinite, nextB.isFinite, nextA > 1e-5 else { return nil }
             alpha = nextA
-            beta = min(max(nextB, -0.35), 0.50)
+            beta = min(max(nextB, -2.5), 2.5)
 
             for idx in pairs.indices {
                 let r = abs(alpha * pairs[idx].rel + beta - pairs[idx].invZ)
@@ -318,7 +318,7 @@ public enum MetricScaleLockSolver {
                 let da = step[k * 2]
                 let db = step[k * 2 + 1]
                 candidate[k].alpha = max(1e-4, params[k].alpha + da)
-                candidate[k].beta = min(max(params[k].beta + db, -0.35), 0.50)
+                candidate[k].beta = min(max(params[k].beta + db, -2.5), 2.5)
                 maxDelta = max(maxDelta, max(abs(da), abs(db)))
             }
             let candObj = evaluateObjective(params: candidate, frames: sampledFrames, framePairs: framePairs, crossSamples: crossSamples)
@@ -422,7 +422,7 @@ public enum MetricScaleLockSolver {
         frames: [ScaleLockFrameInput],
         framePairs: [[(rel: Double, invZ: Double, weight: Double)]],
         crossSamples: [CrossFrameSample],
-        lambdaBeta: Double = 0.02,
+        lambdaBeta: Double = 0.002,
         huberDelta: Double = 0.08
     ) -> Double {
         var total = 0.0
@@ -498,7 +498,7 @@ public enum MetricScaleLockSolver {
         framePairs: [[(rel: Double, invZ: Double, weight: Double)]],
         crossSamples: [CrossFrameSample],
         dampingMu: Double,
-        lambdaBeta: Double = 0.02,
+        lambdaBeta: Double = 0.002,
         huberDelta: Double = 0.08
     ) -> [Double]? {
         let n = params.count * 2

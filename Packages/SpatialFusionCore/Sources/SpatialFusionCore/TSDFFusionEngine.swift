@@ -253,7 +253,7 @@ public actor TSDFFusionEngine {
                     var obsW = frameBaseWeight * pixelConf * effCos * invVarW
 
                     if sdf > trunc {
-                        guard pixelConf >= 0.72 else { continue }
+                        guard pixelConf >= 0.45 else { continue }
                         obsW *= carveScale
                     }
 

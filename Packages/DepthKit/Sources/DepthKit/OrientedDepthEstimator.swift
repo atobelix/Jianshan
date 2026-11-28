@@ -126,12 +126,12 @@ public final class OrientedDepthEstimator: @unchecked Sendable {
             let sensorH = Int(ciImage.extent.height)
             guard sensorW > 16, sensorH > 16 else { return nil }
 
-            let cgOrient = Self.cgOrientationForUpright(orientationCode: orientationCode)
-            let uprightImage = (cgOrient == .up) ? ciImage : ciImage.oriented(cgOrient)
-
+            // Feed native 4:3 sensor frame directly into DepthAnythingV2SmallF16 (518x392, 1.321 vs 1.333 aspect):
+            // avoids 1.76x portrait-to-landscape squash distortion and guarantees 1:1 pixel alignment with ARKit intrinsics.
+            _ = orientationCode
             let request = VNCoreMLRequest(model: vnModel)
             request.imageCropAndScaleOption = .scaleFill
-            let handler = VNImageRequestHandler(ciImage: uprightImage, options: [:])
+            let handler = VNImageRequestHandler(ciImage: ciImage, options: [:])
             do {
                 try handler.perform([request])
             } catch {
@@ -155,16 +155,10 @@ public final class OrientedDepthEstimator: @unchecked Sendable {
             }
 
             guard raw.width > 4, raw.height > 4, !raw.values.isEmpty else { return nil }
-            let rotatedBack = Self.inverseRotateToSensor(
-                values: raw.values,
+            return DisparityMap(
                 width: raw.width,
                 height: raw.height,
-                orientationCode: orientationCode
-            )
-            return DisparityMap(
-                width: rotatedBack.width,
-                height: rotatedBack.height,
-                values: rotatedBack.values,
+                values: raw.values,
                 sensorWidth: sensorW,
                 sensorHeight: sensorH
             )
@@ -176,7 +170,8 @@ public final class OrientedDepthEstimator: @unchecked Sendable {
         orientationCode: Int,
         cacheURL: URL? = nil
     ) -> DisparityMap? {
-        if let cacheURL, let cached = DisparityMap.readFloat16Cache(from: cacheURL) {
+        if let cacheURL, let cached = DisparityMap.readFloat16Cache(from: cacheURL),
+           cached.width >= cached.height {
             return cached
         }
         guard let ciImage = CIImage(contentsOf: imageURL) else { return nil }
