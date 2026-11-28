@@ -270,9 +270,9 @@ final class SpatialRefactorV010Tests: XCTestCase {
         let snap = await cpuEngine.extractIncrementalLiveSnapshot(minConfidenceWeight: 0.5)
         XCTAssertGreaterThan(snap.indices.count, 0)
 
-        // Verify LRU chunk eviction respects maxChunks cap without crashing
-        let tinyEngine = TSDFFusionEngine(voxelSize: 0.05, maxChunks: 4)
-        for step in 0..<5 {
+        // Verify LRU chunk eviction respects maxChunks floor/cap (min 16) without crashing
+        let tinyEngine = TSDFFusionEngine(voxelSize: 0.05, maxChunks: 16)
+        for step in 0..<8 {
             var c2w = matrix_identity_float4x4
             c2w.columns.3 = SIMD4<Float>(Float(step) * 2.0, 0, 0, 1)
             let movedInput = FusionDepthInput(
@@ -280,7 +280,7 @@ final class SpatialRefactorV010Tests: XCTestCase {
                 camToWorld: c2w, fx: 32, fy: 32, cx: 16, cy: 16, isLiDAR: true
             )
             let active = await tinyEngine.integrate(movedInput, sampleStride: 2, frameBaseWeight: 1.0, preferGPU: false)
-            XCTAssertLessThanOrEqual(active, 4)
+            XCTAssertLessThanOrEqual(active, 16)
         }
     }
 
