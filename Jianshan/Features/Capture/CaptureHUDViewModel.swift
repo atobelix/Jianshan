@@ -15,6 +15,7 @@ public final class CaptureHUDViewModel {
     public var coverageAreaSqMeters: Double = 0.0
     public var rtkFixQuality: RTKFixQuality = .invalid
     public var detectedTagCount: Int = 0
+    public var isPlaneCalibrated = false
 
     public let coordinator = ARCaptureCoordinator()
     private let projectStore: any ProjectStore
@@ -42,6 +43,7 @@ public final class CaptureHUDViewModel {
                 self.verifiedPointCount = telemetry.verifiedPointCount
                 self.coverageAreaSqMeters = telemetry.coverageAreaSqMeters
                 self.detectedTagCount = telemetry.detectedTagIDs.count
+                self.isPlaneCalibrated = telemetry.isPlaneCalibrated
             }
         }
         coordinator.onProjectUpdated = { [weak self] updated in

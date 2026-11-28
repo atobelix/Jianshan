@@ -382,20 +382,56 @@ public final class TerrainSceneController {
     }
 
     public func orbit(deltaX: Float, deltaY: Float) {
-        yaw += deltaX * 0.008
-        pitch = simd_clamp(pitch + deltaY * 0.008, -1.35, 1.35)
+        yaw += deltaX * 0.0075
+        pitch = simd_clamp(pitch + deltaY * 0.0075, -1.35, 1.35)
         applyCameraTransform()
     }
 
-    public func zoom(scaleFactor: Float) {
-        zoomScale = simd_clamp(zoomScale * scaleFactor, 0.25, 6.0)
+    /// Zooms around the user's two-finger screen focal point (`focalX`, `focalY` in [-1, +1])
+    /// and softly pulls `panOffset` back inside safe bounds when zooming out so the model never flies off screen.
+    public func zoom(scaleFactor: Float, focalX: Float = 0, focalY: Float = 0) {
+        let clampedFactor = simd_clamp(scaleFactor, 0.75, 1.35)
+        let oldZoom = zoomScale
+        let newZoom = simd_clamp(oldZoom * clampedFactor, 0.35, 6.0)
+        let ratio = newZoom / max(oldZoom, 0.01)
+
+        // Shift panOffset so the point under the user's fingers stays anchored
+        let anchorX = focalX * 0.75
+        let anchorY = focalY * 0.75
+        panOffset.x = anchorX + (panOffset.x - anchorX) * ratio
+        panOffset.y = anchorY + (panOffset.y - anchorY) * ratio
+
+        zoomScale = newZoom
+        clampPanOffset()
         applyCameraTransform()
     }
 
     public func pan(deltaX: Float, deltaY: Float) {
-        panOffset.x += deltaX * 0.003
-        panOffset.y -= deltaY * 0.003
+        let sensitivity: Float = 0.0024
+        panOffset.x += deltaX * sensitivity
+        panOffset.y -= deltaY * sensitivity
+        clampPanOffset()
         applyCameraTransform()
+    }
+
+    public func resetCamera() {
+        yaw = 0
+        pitch = 0.38
+        panOffset = .zero
+        if let entity = terrainEntity {
+            let bounds = entity.visualBounds(relativeTo: entity)
+            let extent = max(bounds.extents.x, max(bounds.extents.y, max(bounds.extents.z, 0.25)))
+            zoomScale = simd_clamp(1.35 / extent, 0.35, 4.0)
+        } else {
+            zoomScale = 1.0
+        }
+        applyCameraTransform()
+    }
+
+    private func clampPanOffset() {
+        let limit = 0.65 * max(1.0, zoomScale)
+        panOffset.x = simd_clamp(panOffset.x, -limit, limit)
+        panOffset.y = simd_clamp(panOffset.y, -limit, limit)
     }
 
     public func renderControlPointPins(_ points: [ControlPoint]) {
@@ -416,10 +452,13 @@ public final class TerrainSceneController {
     }
 
     public func probeElevation(at screenPoint: CGPoint) -> ElevationProbeReading? {
-        guard let arView else { return nil }
+        guard let arView, let target = terrainEntity else { return nil }
         let hits = arView.hitTest(screenPoint)
-        guard let firstHit = hits.first else { return nil }
-        let local = terrainEntity?.convert(position: firstHit.position, from: nil) ?? firstHit.position
+        // Strictly select hits belonging to the 3D surface mesh (ignore pins/frustums)
+        guard let surfaceHit = hits.first(where: { $0.entity === target || $0.entity.parent === target }) ?? hits.first else {
+            return nil
+        }
+        let local = target.convert(position: surfaceHit.position, from: nil)
         let localVec = [Double(local.x), Double(local.y), Double(local.z)]
 
         if let transform = activeTransform {
@@ -483,15 +522,39 @@ public final class TerrainSceneController {
         }
     }
 
+    /// Builds a crisp 3D hollow wireframe camera frustum (8 thin 3D edge beams) instead of flat filled triangles.
     private static func makeFrustumMesh() -> MeshResource {
-        let w: Float = 0.025, h: Float = 0.017, d: Float = -0.05
-        let positions: [SIMD3<Float>] = [
-            .zero, SIMD3(-w, h, d), SIMD3(w, h, d), SIMD3(w, -h, d), SIMD3(-w, -h, d)
+        let w: Float = 0.028, h: Float = 0.019, d: Float = -0.052
+        let apex = SIMD3<Float>(0, 0, 0)
+        let c0 = SIMD3<Float>(-w,  h, d)
+        let c1 = SIMD3<Float>( w,  h, d)
+        let c2 = SIMD3<Float>( w, -h, d)
+        let c3 = SIMD3<Float>(-w, -h, d)
+        let edges: [(SIMD3<Float>, SIMD3<Float>)] = [
+            (apex, c0), (apex, c1), (apex, c2), (apex, c3),
+            (c0, c1), (c1, c2), (c2, c3), (c3, c0)
         ]
-        var desc = MeshDescriptor(name: "TrackFrustum")
-        desc.positions = MeshBuffers.Positions(positions)
-        desc.primitives = .triangles([0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1])
-        return (try? MeshResource.generate(from: [desc])) ?? MeshResource.generateBox(size: 0.03)
+        var pos: [SIMD3<Float>] = []
+        var idx: [UInt32] = []
+        let r: Float = 0.0014
+        for (a, b) in edges {
+            let dir = simd_normalize(b - a)
+            let ref = abs(dir.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
+            let u = simd_normalize(simd_cross(dir, ref)) * r
+            let v = simd_normalize(simd_cross(dir, u)) * r
+            let base = UInt32(pos.count)
+            pos.append(contentsOf: [a - u, a + u, b + u, b - u, a - v, a + v, b + v, b - v])
+            idx.append(contentsOf: [
+                base, base + 1, base + 2, base, base + 2, base + 3,
+                base, base + 2, base + 1, base, base + 3, base + 2,
+                base + 4, base + 5, base + 6, base + 4, base + 6, base + 7,
+                base + 4, base + 6, base + 5, base + 4, base + 7, base + 6
+            ])
+        }
+        var desc = MeshDescriptor(name: "WireframeFrustum")
+        desc.positions = MeshBuffers.Positions(pos)
+        desc.primitives = .triangles(idx)
+        return (try? MeshResource.generate(from: [desc])) ?? MeshResource.generateBox(size: 0.02)
     }
 
     private func makeRGBTexture(colors: [[UInt8]], width: Int, height: Int) -> TextureResource? {

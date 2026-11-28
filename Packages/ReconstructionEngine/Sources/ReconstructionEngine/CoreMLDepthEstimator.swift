@@ -129,6 +129,18 @@ public final class CoreMLDepthEstimator: @unchecked Sendable {
                 return nil
             }
 
+            // Quality gate: verify median metric depth error on anchor pairs is reasonable (< 0.14m)
+            // so wildly drifted frames do not spawn double-walled ghost layers in the TSDF.
+            let metricErrors: [Double] = dispPairs.compactMap { pair in
+                let predInvZ = alpha * pair.rel + beta
+                guard predInvZ > 0.12 else { return nil }
+                return abs((1.0 / predInvZ) - (1.0 / pair.metric))
+            }.sorted()
+            if !metricErrors.isEmpty, metricErrors[metricErrors.count / 2] > 0.14 {
+                JianshanLog.reconstruction.notice("Skipping drifted depth frame (median error \(metricErrors[metricErrors.count / 2])m)")
+                return nil
+            }
+
             let fx = intrinsics.columns.0.x * (Float(depthMap.width) / imgW)
             let fy = intrinsics.columns.1.y * (Float(depthMap.height) / imgH)
             let cx = intrinsics.columns.2.x * (Float(depthMap.width) / imgW)

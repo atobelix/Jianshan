@@ -141,7 +141,9 @@ public final class SpatialTSDFVolume: @unchecked Sendable {
             guard sdf >= -trunc else { continue } // Behind surface beyond truncation band -> ignore
 
             let normalizedTSDF = simd_clamp(sdf / trunc, -1.0, 1.0)
-            let obsW: Float = abs(sdf) <= trunc ? frameWeight : (frameWeight * 0.70)
+            // Aggressive free-space carving when a voxel sits decisively in front of a later observed surface
+            // so earlier drifted closer layers are cleanly erased instead of forming double-walled shelves.
+            let obsW: Float = sdf > trunc ? (frameWeight * 2.4) : frameWeight
 
             guard var existing = voxels[key] else { continue }
             let newWeight = min(existing.weight + obsW, 60.0)

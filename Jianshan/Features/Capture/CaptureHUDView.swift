@@ -51,6 +51,26 @@ public struct CaptureHUDView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
 
+                if !viewModel.isPlaneCalibrated {
+                    Label("左右缓慢移动手机以校准平面与真实尺度", systemImage: "viewfinder")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.top, 10)
+                        .transition(.opacity)
+                } else if !viewModel.isRecording {
+                    Label("平面尺度已校准 · 点击快门开始扫描", systemImage: "checkmark.circle.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.teal)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.top, 10)
+                        .transition(.opacity)
+                }
+
                 Spacer()
 
                 if viewModel.detectedTagCount > 0 {

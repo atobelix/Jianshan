@@ -81,7 +81,10 @@ public enum MultiViewTextureBaker {
         var buckets: [[Int]] = Array(repeating: [], count: views.count)
         var fallbackTris: [Int] = []
 
-        // 3. Assign every triangle to its best front-facing sharp keyframe
+        // 3. Score every triangle against all candidate views (top-3 candidates per triangle)
+        var triCandidates: [[(viewIdx: Int, score: Float)]] = Array(repeating: [], count: triCount)
+        var assignedView = [Int](repeating: -1, count: triCount)
+
         for ti in 0..<triCount {
             let t = mesh.triangles[ti]
             guard t.0 < mesh.vertices.count, t.1 < mesh.vertices.count, t.2 < mesh.vertices.count else { continue }
@@ -93,7 +96,6 @@ public enum MultiViewTextureBaker {
             let nLen = simd_length(rawN)
             let normal = nLen > 1e-6 ? (rawN / nLen) : SIMD3<Float>(0, 1, 0)
 
-            // Compute packed atlas UV corners for this triangle
             let (p0, p1, p2) = atlasTrianglePixels(index: ti, gridSide: gridSide, cellPx: cellPx, margin: margin)
             let invS = 1.0 / Float(effectiveAtlas)
             let base = ti * 6
@@ -104,8 +106,7 @@ public enum MultiViewTextureBaker {
             uvBuffer[base + 4] = p2.x * invS
             uvBuffer[base + 5] = 1.0 - p2.y * invS
 
-            var bestView = -1
-            var bestScore: Float = 0.0
+            var cands: [(viewIdx: Int, score: Float)] = []
             for vi in 0..<views.count {
                 let view = views[vi]
                 guard projectPoint(v0, view: view) != nil,
@@ -114,16 +115,70 @@ public enum MultiViewTextureBaker {
                 let toCam = view.camPos - center
                 let dist = max(0.25, simd_length(toCam))
                 let cosAngle = abs(simd_dot(normal, toCam / dist))
-                guard cosAngle > 0.12 else { continue }
+                guard cosAngle > 0.15 else { continue }
+                // Prefer front-facing, close, sharp views
                 let score = (cosAngle * cosAngle * sqrt(view.sharpness)) / (0.4 + dist)
-                if score > bestScore {
-                    bestScore = score
-                    bestView = vi
-                }
+                cands.append((vi, score))
             }
+            if !cands.isEmpty {
+                cands.sort { $0.score > $1.score }
+                if cands.count > 4 { cands = Array(cands.prefix(4)) }
+                let maxS = max(cands[0].score, 1e-5)
+                // Normalize scores to [0, 1] so MRF smoothness weight is scale-invariant
+                triCandidates[ti] = cands.map { ($0.viewIdx, $0.score / maxS) }
+                assignedView[ti] = cands[0].viewIdx
+            }
+        }
 
-            if bestView >= 0 {
-                buckets[bestView].append(ti)
+        // 3b. Potts MRF spatial view-coherence smoothing over edge-adjacent triangles:
+        // Forces contiguous surfaces (monitor, keyboard, desk) to share ONE coherent camera view,
+        // eliminating per-triangle jigsaw patchwork seams.
+        struct EdgeKey: Hashable { let a: Int; let b: Int }
+        var edgeToTris: [EdgeKey: [Int]] = [:]
+        edgeToTris.reserveCapacity(triCount * 2)
+        for ti in 0..<triCount {
+            let t = mesh.triangles[ti]
+            for (u, v) in [(t.0, t.1), (t.1, t.2), (t.2, t.0)] {
+                let key = EdgeKey(a: min(u, v), b: max(u, v))
+                edgeToTris[key, default: []].append(ti)
+            }
+        }
+        var triNeighbors = [[Int]](repeating: [], count: triCount)
+        for list in edgeToTris.values where list.count == 2 {
+            triNeighbors[list[0]].append(list[1])
+            triNeighbors[list[1]].append(list[0])
+        }
+
+        let smoothnessWeight: Float = 0.85
+        var nextAssigned = assignedView
+        for _ in 0..<6 {
+            for ti in 0..<triCount {
+                let cands = triCandidates[ti]
+                guard cands.count > 1 else { continue }
+                let nbs = triNeighbors[ti]
+                guard !nbs.isEmpty else { continue }
+                var bestV = assignedView[ti]
+                var bestObj: Float = -1.0
+                for cand in cands {
+                    var agree: Float = 0
+                    for nb in nbs where assignedView[nb] == cand.viewIdx {
+                        agree += 1.0
+                    }
+                    let obj = cand.score + smoothnessWeight * (agree / Float(nbs.count))
+                    if obj > bestObj {
+                        bestObj = obj
+                        bestV = cand.viewIdx
+                    }
+                }
+                nextAssigned[ti] = bestV
+            }
+            assignedView = nextAssigned
+        }
+
+        for ti in 0..<triCount {
+            let vIdx = assignedView[ti]
+            if vIdx >= 0 {
+                buckets[vIdx].append(ti)
             } else {
                 fallbackTris.append(ti)
             }

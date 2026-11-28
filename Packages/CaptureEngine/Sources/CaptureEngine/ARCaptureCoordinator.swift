@@ -16,6 +16,7 @@ public struct CaptureTelemetry: Sendable {
     public var detectedTagIDs: [Int]
     public var verifiedPointCount: Int
     public var coverageAreaSqMeters: Double
+    public var isPlaneCalibrated: Bool
 
     public init(
         capturedFrames: Int = 0,
@@ -24,7 +25,8 @@ public struct CaptureTelemetry: Sendable {
         thermalState: ProcessInfo.ThermalState = .nominal,
         detectedTagIDs: [Int] = [],
         verifiedPointCount: Int = 0,
-        coverageAreaSqMeters: Double = 0.0
+        coverageAreaSqMeters: Double = 0.0,
+        isPlaneCalibrated: Bool = false
     ) {
         self.capturedFrames = capturedFrames
         self.warning = warning
@@ -33,6 +35,7 @@ public struct CaptureTelemetry: Sendable {
         self.detectedTagIDs = detectedTagIDs
         self.verifiedPointCount = verifiedPointCount
         self.coverageAreaSqMeters = coverageAreaSqMeters
+        self.isPlaneCalibrated = isPlaneCalibrated
     }
 }
 
@@ -85,6 +88,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     private var latestGravity = SIMD3<Float>(0, -1, 0)
     private var latestOverlap: Double = 1.0
     private var detectedTagIDs: Set<Int> = []
+    private var calibratedPlanePoints: [UUID: [SIMD3<Float>]] = [:]
     private var frameCounter: Int = 0
     private var isProcessingFrame = false
     private var isDetectingTags = false
@@ -113,42 +117,58 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
 
     @MainActor
     private func setupSharedVisualResources() {
-        let w: Float = 0.020, h: Float = 0.013, d: Float = -0.038
-        let positions: [SIMD3<Float>] = [
-            SIMD3<Float>(0, 0, 0),
-            SIMD3<Float>(-w,  h, d), SIMD3<Float>( w,  h, d),
-            SIMD3<Float>( w, -h, d), SIMD3<Float>(-w, -h, d)
+        // Hollow 3D wireframe camera frustum (8 thin edges) instead of flat paper triangles
+        let w: Float = 0.022, h: Float = 0.015, d: Float = -0.042
+        let apex = SIMD3<Float>(0, 0, 0)
+        let c0 = SIMD3<Float>(-w,  h, d), c1 = SIMD3<Float>( w,  h, d)
+        let c2 = SIMD3<Float>( w, -h, d), c3 = SIMD3<Float>(-w, -h, d)
+        let edges: [(SIMD3<Float>, SIMD3<Float>)] = [
+            (apex, c0), (apex, c1), (apex, c2), (apex, c3),
+            (c0, c1), (c1, c2), (c2, c3), (c3, c0)
         ]
-        let indices: [UInt32] = [
-            0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1,
-            0, 2, 1, 0, 3, 2, 0, 4, 3, 0, 1, 4
-        ]
-        var desc = MeshDescriptor(name: "SharedSubtleFrustum")
-        desc.positions = MeshBuffers.Positions(positions)
-        desc.primitives = .triangles(indices)
+        var pos: [SIMD3<Float>] = []
+        var idx: [UInt32] = []
+        let r: Float = 0.0009
+        for (a, b) in edges {
+            let dir = simd_normalize(b - a)
+            let ref = abs(dir.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
+            let u = simd_normalize(simd_cross(dir, ref)) * r
+            let v = simd_normalize(simd_cross(dir, u)) * r
+            let base = UInt32(pos.count)
+            pos.append(contentsOf: [a - u, a + u, b + u, b - u, a - v, a + v, b + v, b - v])
+            idx.append(contentsOf: [
+                base, base + 1, base + 2, base, base + 2, base + 3,
+                base, base + 2, base + 1, base, base + 3, base + 2,
+                base + 4, base + 5, base + 6, base + 4, base + 6, base + 7,
+                base + 4, base + 6, base + 5, base + 4, base + 7, base + 6
+            ])
+        }
+        var desc = MeshDescriptor(name: "WireframeFrustum")
+        desc.positions = MeshBuffers.Positions(pos)
+        desc.primitives = .triangles(idx)
         sharedFrustumMesh = try? MeshResource.generate(from: [desc])
 
-        var fMat = UnlitMaterial(color: UIColor(red: 0.25, green: 0.85, blue: 0.78, alpha: 0.22))
-        fMat.blending = .transparent(opacity: 0.22)
+        var fMat = UnlitMaterial(color: UIColor(red: 0.30, green: 0.90, blue: 0.84, alpha: 0.50))
+        fMat.blending = .transparent(opacity: 0.50)
         sharedFrustumMaterial = fMat
 
         // Dual-state ocean-simulation triangulated mesh materials:
         // Newly discovered / unfitted -> soft translucent ocean blue
-        var uFill = UnlitMaterial(color: UIColor(red: 0.14, green: 0.56, blue: 0.98, alpha: 0.22))
-        uFill.blending = .transparent(opacity: 0.22)
+        var uFill = UnlitMaterial(color: UIColor(red: 0.14, green: 0.56, blue: 0.98, alpha: 0.18))
+        uFill.blending = .transparent(opacity: 0.18)
         unscannedFillMaterial = uFill
 
-        var uWire = UnlitMaterial(color: UIColor(red: 0.42, green: 0.78, blue: 1.0, alpha: 0.65))
+        var uWire = UnlitMaterial(color: UIColor(red: 0.48, green: 0.82, blue: 1.0, alpha: 0.65))
         uWire.blending = .transparent(opacity: 0.65)
         unscannedWireMaterial = uWire
 
-        // Stabilized / fitted -> ultra-transparent fill + crisp thin cyan-white triangular wireframe
-        var fitFill = UnlitMaterial(color: UIColor(red: 0.20, green: 0.90, blue: 0.85, alpha: 0.03))
-        fitFill.blending = .transparent(opacity: 0.03)
+        // Stabilized / fitted -> ultra-transparent fill + razor-thin cyan-white triangular wireframe
+        var fitFill = UnlitMaterial(color: UIColor(red: 0.20, green: 0.90, blue: 0.85, alpha: 0.02))
+        fitFill.blending = .transparent(opacity: 0.02)
         fittedFillMaterial = fitFill
 
-        var fitWire = UnlitMaterial(color: UIColor(red: 0.72, green: 0.98, blue: 1.0, alpha: 0.70))
-        fitWire.blending = .transparent(opacity: 0.70)
+        var fitWire = UnlitMaterial(color: UIColor(red: 0.78, green: 0.98, blue: 1.0, alpha: 0.72))
+        fitWire.blending = .transparent(opacity: 0.72)
         fittedWireMaterial = fitWire
     }
 
@@ -168,6 +188,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             self.pendingManualShot = false
             self.latestOverlap = 1.0
             self.detectedTagIDs.removeAll()
+            self.calibratedPlanePoints.removeAll()
             self.frameCounter = 0
             self.isProcessingFrame = false
             self.isDetectingTags = false
@@ -214,7 +235,12 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         motionManager.stopDeviceMotionUpdates()
 
         guard let project = snapshot.0, let writer = snapshot.1 else { return snapshot.0 }
-        let verified = pointTracker.verifiedPoints()
+        var verified = pointTracker.verifiedPoints()
+        // Merge Apple-Measure-calibrated ARPlaneAnchor metric vertices as high-confidence scale anchors
+        let planeWorldPts = withState { self.calibratedPlanePoints.values.flatMap { $0 } }
+        for wp in planeWorldPts {
+            verified.append(VerifiedColoredPoint(position: wp, color: SIMD3<UInt8>(160, 165, 160), observations: 8))
+        }
         guard !verified.isEmpty else { return project }
         do {
             let updated = try await writer.writeVerifiedRGBCloud(verified, to: project)
@@ -247,6 +273,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         let planes = anchors.compactMap { $0 as? ARPlaneAnchor }
         guard !planes.isEmpty else { return }
         let snapshots = planes.map { PlaneSnapshot(anchor: $0) }
+        recordCalibratedPlaneAnchors(snapshots)
         Task { @MainActor [weak self] in
             for snap in snapshots { self?.upsertPlaneWireframe(snap) }
         }
@@ -256,6 +283,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         let planes = anchors.compactMap { $0 as? ARPlaneAnchor }
         guard !planes.isEmpty else { return }
         let snapshots = planes.map { PlaneSnapshot(anchor: $0) }
+        recordCalibratedPlaneAnchors(snapshots)
         Task { @MainActor [weak self] in
             for snap in snapshots { self?.upsertPlaneWireframe(snap) }
         }
@@ -264,10 +292,29 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     public func session(_ session: ARSession, didRemove anchors: [ARAnchor]) {
         let ids = anchors.compactMap { ($0 as? ARPlaneAnchor)?.identifier }
         guard !ids.isEmpty else { return }
+        withState {
+            for id in ids { self.calibratedPlanePoints.removeValue(forKey: id) }
+        }
         Task { @MainActor [weak self] in
             for id in ids {
                 self?.planeEntities[id]?.root.removeFromParent()
                 self?.planeEntities.removeValue(forKey: id)
+            }
+        }
+    }
+
+    private func recordCalibratedPlaneAnchors(_ snapshots: [PlaneSnapshot]) {
+        withState {
+            for snap in snapshots {
+                let strideStep = max(1, snap.vertices.count / 64)
+                var worldPts: [SIMD3<Float>] = []
+                worldPts.reserveCapacity(min(snap.vertices.count, 64))
+                for i in stride(from: 0, to: snap.vertices.count, by: strideStep) {
+                    let v = snap.vertices[i]
+                    let h = snap.transform * SIMD4<Float>(v.x, v.y, v.z, 1.0)
+                    worldPts.append(SIMD3<Float>(h.x, h.y, h.z))
+                }
+                self.calibratedPlanePoints[snap.id] = worldPts
             }
         }
     }
@@ -341,43 +388,68 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         return try? MeshResource.generate(from: [desc])
     }
 
-    /// Generates an ultra-thin continuous triangular wireframe ribbon mesh (2.2mm line width)
-    /// directly along the unique edges of `ARPlaneAnchor.geometry` for hydrodynamic/FEM visual clarity.
+    /// Generates a razor-thin continuous triangular wireframe ribbon mesh (0.65mm half-width, <0.5mm on screen)
+    /// with midpoint subdivision down to ~9cm edge length for fine hydrodynamic/FEM surface clarity.
     private static func buildPlaneWireframeMesh(vertices: [SIMD3<Float>], triIndices: [Int16]) -> MeshResource? {
-        struct EdgeKey: Hashable { let a: Int; let b: Int }
-        var uniqueEdges: Set<EdgeKey> = []
-        uniqueEdges.reserveCapacity(triIndices.count)
-
+        var tris: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)] = []
+        tris.reserveCapacity(triIndices.count)
         for i in stride(from: 0, to: triIndices.count - 2, by: 3) {
             let i0 = Int(triIndices[i]), i1 = Int(triIndices[i + 1]), i2 = Int(triIndices[i + 2])
-            for (u, v) in [(i0, i1), (i1, i2), (i2, i0)] {
-                guard u < vertices.count, v < vertices.count, u != v else { continue }
-                uniqueEdges.insert(EdgeKey(a: min(u, v), b: max(u, v)))
-            }
+            guard i0 < vertices.count, i1 < vertices.count, i2 < vertices.count else { continue }
+            tris.append((vertices[i0], vertices[i1], vertices[i2]))
         }
-        guard !uniqueEdges.isEmpty else { return nil }
 
-        let halfW: Float = 0.0022
-        let lift = SIMD3<Float>(0, 0.0015, 0)
+        // Subdivide coarse ARKit triangles (up to 2 passes) so triangles stay fine (~8-10cm) like an ocean FEM grid
+        for _ in 0..<2 {
+            var refined: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)] = []
+            refined.reserveCapacity(tris.count * 2)
+            for (a, b, c) in tris {
+                let maxEdge = max(simd_distance(a, b), max(simd_distance(b, c), simd_distance(c, a)))
+                if maxEdge > 0.11 && refined.count < 1600 {
+                    let ab = (a + b) * 0.5, bc = (b + c) * 0.5, ca = (c + a) * 0.5
+                    refined.append((a, ab, ca))
+                    refined.append((ab, b, bc))
+                    refined.append((ca, bc, c))
+                    refined.append((ab, bc, ca))
+                } else {
+                    refined.append((a, b, c))
+                }
+            }
+            tris = refined
+        }
+
+        struct QuantEdge: Hashable { let ax: Int32; let az: Int32; let bx: Int32; let bz: Int32 }
+        var seenEdges: Set<QuantEdge> = []
+        seenEdges.reserveCapacity(tris.count * 2)
+
+        let halfW: Float = 0.00065
+        let lift = SIMD3<Float>(0, 0.0012, 0)
         var pos: [SIMD3<Float>] = []
         var idx: [UInt32] = []
-        pos.reserveCapacity(uniqueEdges.count * 4)
-        idx.reserveCapacity(uniqueEdges.count * 12)
+        pos.reserveCapacity(tris.count * 6)
+        idx.reserveCapacity(tris.count * 18)
 
-        for edge in uniqueEdges {
-            let a = vertices[edge.a] + lift
-            let b = vertices[edge.b] + lift
-            let d = b - a
-            let len = simd_length(d)
-            guard len > 0.01 else { continue }
-            // Plane local normal is +Y, so perp in plane is cross(d, +Y)
-            let perp = simd_normalize(SIMD3<Float>(-d.z, 0, d.x)) * halfW
-            let base = UInt32(pos.count)
-            pos.append(contentsOf: [a - perp, a + perp, b + perp, b - perp])
-            idx.append(contentsOf: [
-                base, base + 1, base + 2, base, base + 2, base + 3,
-                base, base + 2, base + 1, base, base + 3, base + 2
-            ])
+        for (va, vb, vc) in tris {
+            for (p0, p1) in [(va, vb), (vb, vc), (vc, va)] {
+                let q0x = Int32((p0.x * 200).rounded()), q0z = Int32((p0.z * 200).rounded())
+                let q1x = Int32((p1.x * 200).rounded()), q1z = Int32((p1.z * 200).rounded())
+                let key = (q0x < q1x || (q0x == q1x && q0z <= q1z))
+                    ? QuantEdge(ax: q0x, az: q0z, bx: q1x, bz: q1z)
+                    : QuantEdge(ax: q1x, az: q1z, bx: q0x, bz: q0z)
+                guard seenEdges.insert(key).inserted else { continue }
+
+                let a = p0 + lift
+                let b = p1 + lift
+                let d = b - a
+                guard simd_length(d) > 0.008 else { continue }
+                let perp = simd_normalize(SIMD3<Float>(-d.z, 0, d.x)) * halfW
+                let base = UInt32(pos.count)
+                pos.append(contentsOf: [a - perp, a + perp, b + perp, b - perp])
+                idx.append(contentsOf: [
+                    base, base + 1, base + 2, base, base + 2, base + 3,
+                    base, base + 2, base + 1, base, base + 3, base + 2
+                ])
+            }
         }
         guard !pos.isEmpty else { return nil }
         var desc = MeshDescriptor(name: "PlaneWireframe")
@@ -597,7 +669,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         let thermal = ProcessInfo.processInfo.thermalState
         let finalWarning = (thermal == .serious || thermal == .critical) ? .thermalHigh : warning
         let stats = pointTracker.fastStats()
-        let tags = withState { Array(self.detectedTagIDs).sorted() }
+        let (tags, calibrated) = withState { (Array(self.detectedTagIDs).sorted(), !self.calibratedPlanePoints.isEmpty) }
         onTelemetryUpdate?(CaptureTelemetry(
             capturedFrames: frameCount,
             warning: finalWarning,
@@ -605,7 +677,8 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             thermalState: thermal,
             detectedTagIDs: tags,
             verifiedPointCount: stats.verifiedCount,
-            coverageAreaSqMeters: stats.coverageAreaSqMeters
+            coverageAreaSqMeters: stats.coverageAreaSqMeters,
+            isPlaneCalibrated: calibrated
         ))
     }
 

@@ -188,13 +188,13 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
                         activeCameraIndex: selectedIndices.last
                     ))
 
-                    let minWeight: Float = fusedFrames >= 4 ? 2.0 : 1.0
+                    let minWeight: Float = fusedFrames >= 5 ? max(2.2, Float(fusedFrames) * 0.18) : 1.0
                     var mesh3D = tsdf.extractSurfaceNetsMesh(minConfidenceWeight: minWeight)
                     if mesh3D.triangles.isEmpty {
-                        mesh3D = tsdf.extractSurfaceNetsMesh(minConfidenceWeight: 0.8)
+                        mesh3D = tsdf.extractSurfaceNetsMesh(minConfidenceWeight: 1.0)
                     }
                     if !mesh3D.triangles.isEmpty {
-                        mesh3D = MeshPostProcessor.cleanAndSmooth(mesh3D, smoothingIterations: 4)
+                        mesh3D = MeshPostProcessor.cleanAndSmooth(mesh3D, smoothingIterations: 6)
                     }
 
                     if !mesh3D.triangles.isEmpty {
