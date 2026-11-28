@@ -48,8 +48,8 @@ public struct CaptureHUDView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
 
-                // Non-blocking VIO baseline calibration progress bar (Review Item J)
-                if viewModel.baselineProgress < 0.99 {
+                // Show VIO baseline calibration progress bar ONLY after recording begins
+                if viewModel.isRecording && viewModel.baselineProgress < 0.99 {
                     HStack(spacing: 8) {
                         ProgressView(value: viewModel.baselineProgress)
                             .tint(.teal)
@@ -115,9 +115,11 @@ public struct CaptureHUDView: View {
             Spacer(minLength: 4)
 
             HStack(spacing: 8) {
-                Circle()
-                    .fill(viewModel.isPlaneCalibrated ? Color.green : Color.yellow)
-                    .frame(width: 8, height: 8)
+                if viewModel.isRecording || viewModel.capturedFrames > 0 {
+                    Circle()
+                        .fill(viewModel.isPlaneCalibrated ? Color.green : Color.yellow)
+                        .frame(width: 8, height: 8)
+                }
                 Text("\(viewModel.capturedFrames) 帧")
                     .monospacedDigit()
                 if viewModel.coverageAreaSqMeters >= 0.1 {

@@ -177,21 +177,45 @@ public enum MeshPostProcessor {
     }
 
     public static func decimateQEM(_ mesh: TerrainMesh, targetTriangleCount: Int) -> TerrainMesh {
+        var current = mesh
+        let target = max(100, targetTriangleCount)
+        guard current.triangles.count > target else { return current }
+
+        // Multi-round topology-safe QEM:
+        // - At most one collapse per vertex per round (prevents union-find chain explosions & vertex teleportation).
+        // - Strict incident-triangle normal-flip guard (`dot(oldN, newN) >= 0.25`) prevents shattered/folded faces.
+        for _ in 0..<4 {
+            let tCount = current.triangles.count
+            guard tCount > target else { break }
+            let next = decimateQEMSingleRound(current, targetTriangleCount: target)
+            if next.triangles.count >= tCount - max(10, tCount / 100) {
+                current = next
+                break
+            }
+            current = next
+        }
+        return current
+    }
+
+    private static func decimateQEMSingleRound(_ mesh: TerrainMesh, targetTriangleCount: Int) -> TerrainMesh {
         let vCount = mesh.vertices.count
         let tCount = mesh.triangles.count
-        guard tCount > targetTriangleCount, targetTriangleCount >= 100 else { return mesh }
+        guard tCount > targetTriangleCount else { return mesh }
 
         var positions = mesh.vertices.map { SIMD3<Double>($0[0], $0[1], $0[2]) }
         var quadrics = [Quadric](repeating: Quadric(), count: vCount)
         var faceNormals = [SIMD3<Double>](repeating: SIMD3<Double>(0, 1, 0), count: tCount)
+        var vertToTris = [[Int]](repeating: [], count: vCount)
 
         struct EdgeKey: Hashable { let a: Int; let b: Int }
         var edgeTris: [EdgeKey: [Int]] = [:]
         edgeTris.reserveCapacity(tCount * 2)
 
-        // 1. Accumulate triangle plane quadrics
         for (ti, t) in mesh.triangles.enumerated() {
             guard t.0 < vCount, t.1 < vCount, t.2 < vCount else { continue }
+            vertToTris[t.0].append(ti)
+            vertToTris[t.1].append(ti)
+            vertToTris[t.2].append(ti)
             let p0 = positions[t.0], p1 = positions[t.1], p2 = positions[t.2]
             let rawN = simd_cross(p1 - p0, p2 - p0)
             let area2 = simd_length(rawN)
@@ -207,7 +231,17 @@ public enum MeshPostProcessor {
             }
         }
 
-        // 2. Add perpendicular penalty planes on open boundaries (w=100) and sharp creases >40° (w=25)
+        // Compute median edge length to bound maximum collapse span
+        var edgeLengths: [Double] = []
+        edgeLengths.reserveCapacity(edgeTris.count)
+        for edge in edgeTris.keys {
+            edgeLengths.append(simd_distance(positions[edge.a], positions[edge.b]))
+        }
+        edgeLengths.sort()
+        let medianEdge = edgeLengths.isEmpty ? 0.05 : edgeLengths[edgeLengths.count / 2]
+        let maxCollapseLen = max(0.06, medianEdge * 3.5)
+
+        // Add perpendicular penalty planes on open boundaries (w=100) and sharp creases >40° (w=25)
         for (edge, tris) in edgeTris {
             let p0 = positions[edge.a], p1 = positions[edge.b]
             let eDir = p1 - p0
@@ -238,12 +272,14 @@ public enum MeshPostProcessor {
             }
         }
 
-        // 3. Score candidate edges by quadric error and collapse lowest-cost edges via union-find
+        // Score candidate edges using current positions
         var candidates: [(a: Int, b: Int, cost: Double, pos: SIMD3<Double>)] = []
         candidates.reserveCapacity(edgeTris.count)
         for edge in edgeTris.keys {
+            let pA = positions[edge.a], pB = positions[edge.b]
+            guard simd_distance(pA, pB) <= maxCollapseLen else { continue }
             let q = quadrics[edge.a] + quadrics[edge.b]
-            let pA = positions[edge.a], pB = positions[edge.b], pMid = (pA + pB) * 0.5
+            let pMid = (pA + pB) * 0.5
             let cA = q.evaluate(pA), cB = q.evaluate(pB), cM = q.evaluate(pMid)
             if cM <= cA && cM <= cB {
                 candidates.append((edge.a, edge.b, cM, pMid))
@@ -255,37 +291,58 @@ public enum MeshPostProcessor {
         }
         candidates.sort { $0.cost < $1.cost }
 
-        var parent = Array(0..<vCount)
-        func find(_ x: Int) -> Int {
-            var r = x
-            while parent[r] != r { r = parent[r] }
-            var cur = x
-            while parent[cur] != r {
-                let nxt = parent[cur]
-                parent[cur] = r
-                cur = nxt
+        // Independent-set collapse: each vertex (and its 1-ring) participates in at most 1 collapse per round
+        var locked = [Bool](repeating: false, count: vCount)
+        var remap = Array(0..<vCount)
+        var remainingTris = tCount
+
+        func causesNormalFlip(vKeep: Int, vDrop: Int, newPos: SIMD3<Double>) -> Bool {
+            for vCheck in [vKeep, vDrop] {
+                for ti in vertToTris[vCheck] {
+                    let t = mesh.triangles[ti]
+                    // Triangles containing BOTH vKeep and vDrop are deleted by this collapse
+                    let hasKeep = (t.0 == vKeep || t.1 == vKeep || t.2 == vKeep)
+                    let hasDrop = (t.0 == vDrop || t.1 == vDrop || t.2 == vDrop)
+                    if hasKeep && hasDrop { continue }
+                    let oldN = faceNormals[ti]
+                    let p0 = (t.0 == vKeep || t.0 == vDrop) ? newPos : positions[t.0]
+                    let p1 = (t.1 == vKeep || t.1 == vDrop) ? newPos : positions[t.1]
+                    let p2 = (t.2 == vKeep || t.2 == vDrop) ? newPos : positions[t.2]
+                    let rawN = simd_cross(p1 - p0, p2 - p0)
+                    let area2 = simd_length(rawN)
+                    if area2 < 1e-9 { return true }
+                    if simd_dot(rawN / area2, oldN) < 0.25 { return true }
+                }
             }
-            return r
+            return false
         }
 
-        var remainingTris = tCount
-        let targetRemovals = (tCount - targetTriangleCount) / 2
-        var collapsed = 0
         for cand in candidates {
-            if collapsed >= targetRemovals || remainingTris <= targetTriangleCount { break }
-            let ra = find(cand.a), rb = find(cand.b)
-            guard ra != rb else { continue }
-            parent[rb] = ra
-            positions[ra] = cand.pos
-            quadrics[ra] = quadrics[ra] + quadrics[rb]
-            collapsed += 1
+            if remainingTris <= targetTriangleCount { break }
+            let a = cand.a, b = cand.b
+            if locked[a] || locked[b] { continue }
+            if causesNormalFlip(vKeep: a, vDrop: b, newPos: cand.pos) { continue }
+
+            remap[b] = a
+            positions[a] = cand.pos
+            locked[a] = true
+            locked[b] = true
+            // Lock 1-ring neighbors so adjacent triangles' vertices stay exact during this round
+            for ti in vertToTris[a] {
+                let t = mesh.triangles[ti]
+                locked[t.0] = true; locked[t.1] = true; locked[t.2] = true
+            }
+            for ti in vertToTris[b] {
+                let t = mesh.triangles[ti]
+                locked[t.0] = true; locked[t.1] = true; locked[t.2] = true
+            }
             remainingTris -= 2
         }
 
         var remappedTris: [(Int, Int, Int)] = []
         remappedTris.reserveCapacity(max(targetTriangleCount, 128))
         for t in mesh.triangles {
-            let a = find(t.0), b = find(t.1), c = find(t.2)
+            let a = remap[t.0], b = remap[t.1], c = remap[t.2]
             if a != b && b != c && c != a {
                 remappedTris.append((a, b, c))
             }

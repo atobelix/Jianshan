@@ -67,7 +67,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     private let tagDetector: any FiducialTargetDetector = VisionAprilTagDetector()
     private let depthEstimator = OrientedDepthEstimator()
     private let onlineScale = OnlineScaleTracker(emaAlpha: 0.35)
-    private let liveFusion = TSDFFusionEngine(voxelSize: 0.025, maxChunks: 6144)
+    private let liveFusion = TSDFFusionEngine(voxelSize: 0.018, maxChunks: 8192)
     private let liveCIContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     private let motionManager = CMMotionManager()
     private let impactCapture = UIImpactFeedbackGenerator(style: .light)
@@ -248,6 +248,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
 
     public func setRecording(_ enabled: Bool) {
         withState { self.isRecording = enabled }
+        liveMetalView?.setScanningActive(enabled)
     }
 
     public func triggerManualShot() {
@@ -304,13 +305,14 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             }
         }
 
-        // 2. Event-driven live depth fusion (>5 cm translation OR >5° rotation, stationary < 0.5 Hz)
-        if !tick.depthBusy && shouldTriggerLiveDepth(current: frame.camera.transform, last: tick.lastDepthT, lastTime: tick.lastDepthTime) {
-            scheduleLiveDepthFusion(frame: frame, gravity: tick.gravity)
-        }
-
-        if tick.count % 20 == 0, !tick.detecting {
-            detectAprilTags(in: frame)
+        // Only run live depth fusion, wireframe mesh, and AprilTag detection once recording starts
+        if tick.recording {
+            if !tick.depthBusy && shouldTriggerLiveDepth(current: frame.camera.transform, last: tick.lastDepthT, lastTime: tick.lastDepthTime) {
+                scheduleLiveDepthFusion(frame: frame, gravity: tick.gravity)
+            }
+            if tick.count % 20 == 0, !tick.detecting {
+                detectAprilTags(in: frame)
+            }
         }
 
         if tick.manual && !tick.busy {

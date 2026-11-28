@@ -32,6 +32,7 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
 
     private struct RenderState {
         var latestFrame: ARFrame?
+        var isScanningActive: Bool = false
         var meshBuffer: MTLBuffer?
         var meshVertexCount: Int = 0
         var frustumBuffer: MTLBuffer?
@@ -172,6 +173,11 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
     /// Updates the current ARFrame (called from ARSession delegate queue).
     public func updateARFrame(_ frame: ARFrame) {
         stateLock.withLock { $0.latestFrame = frame }
+    }
+
+    /// Toggles blue veil, 3D mesh wireframe, and frustum rendering (off before recording starts to save GPU/battery).
+    public func setScanningActive(_ active: Bool) {
+        stateLock.withLock { $0.isScanningActive = active }
     }
 
     /// Atomically swaps the unified 3D progress mesh GPU buffer from an immutable snapshot.
@@ -315,6 +321,14 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
             enc.setFragmentTexture(yTex, index: 0)
             enc.setFragmentTexture(cbcrTex, index: 1)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+
+        // Before recording starts, render ONLY Pass 0 raw 60fps camera preview (zero veil/mesh GPU overhead)
+        if !snapshot.isScanningActive {
+            enc.endEncoding()
+            cmd.present(drawable)
+            cmd.commit()
+            return
         }
 
         let viewMat = frame.camera.viewMatrix(for: .portrait)
