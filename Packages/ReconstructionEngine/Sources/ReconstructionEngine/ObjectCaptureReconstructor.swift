@@ -278,7 +278,25 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
                             return
                         }
 
-                        let preview = await fusion.extractColoredPreviewCloud(minConfidenceWeight: k >= 3 ? 1.5 : 0.7, maxPoints: 5000)
+                        // Show real growing 3D triangulated mesh during reconstruction (every 2 frames, never paper-thin dots)
+                        var livePreviewMesh: TerrainMesh? = nil
+                        if k == 0 || k == photoViews.count - 1 || k % 2 == 1 {
+                            let snap = await fusion.extractIncrementalLiveSnapshot(minConfidenceWeight: k >= 4 ? 0.85 : 0.45)
+                            if snap.indices.count >= 3 {
+                                let pVerts = snap.positions.map { [Double($0.x), Double($0.y), Double($0.z)] }
+                                let pCols = snap.colors.map { [$0.x, $0.y, $0.z] }
+                                let maxPreviewTris = 28_000
+                                let totalTris = snap.indices.count / 3
+                                let triStep = max(1, totalTris / maxPreviewTris)
+                                var pTris: [(Int, Int, Int)] = []
+                                pTris.reserveCapacity(min(totalTris, maxPreviewTris))
+                                for ti in stride(from: 0, to: totalTris, by: triStep) {
+                                    let base = ti * 3
+                                    pTris.append((Int(snap.indices[base]), Int(snap.indices[base + 1]), Int(snap.indices[base + 2])))
+                                }
+                                livePreviewMesh = TerrainMesh(vertices: pVerts, triangles: pTris, vertexColors: pCols)
+                            }
+                        }
                         let frac = 0.32 + 0.46 * (Double(k + 1) / Double(max(1, photoViews.count)))
                         continuation.yield(ReconstructionProgress(
                             fractionCompleted: frac,
@@ -286,7 +304,7 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
                             iterationIndex: k + 1,
                             totalIterations: photoViews.count,
                             message: "光度精修与体素融合 \(k + 1)/\(photoViews.count)（\(activeChunks) 活跃块）...",
-                            previewMesh: preview.vertices.isEmpty ? nil : preview,
+                            previewMesh: livePreviewMesh,
                             cameraTrajectory: trajectory,
                             activeCameraIndex: selectedIndices[k]
                         ))

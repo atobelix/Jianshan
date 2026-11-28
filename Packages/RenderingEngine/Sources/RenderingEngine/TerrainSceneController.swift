@@ -266,19 +266,27 @@ public final class TerrainSceneController {
         for i in 0..<count {
             let v = mesh.vertices[i]
             let p = SIMD3<Float>(Float(v[0]), Float(v[1]), Float(v[2]))
-            let base = UInt32(positions.count)
-            positions.append(p + SIMD3<Float>(-halfSize, -halfSize, 0))
-            positions.append(p + SIMD3<Float>( halfSize, -halfSize, 0))
-            positions.append(p + SIMD3<Float>( halfSize,  halfSize, 0))
-            positions.append(p + SIMD3<Float>(-halfSize,  halfSize, 0))
-            indices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 3])
-
+            // 3D double-sided crossed quads (XY + XZ + YZ) so point previews never vanish edge-on like flat paper
+            let planes: [(SIMD3<Float>, SIMD3<Float>)] = [
+                (SIMD3<Float>(halfSize, 0, 0), SIMD3<Float>(0, halfSize, 0)),
+                (SIMD3<Float>(halfSize, 0, 0), SIMD3<Float>(0, 0, halfSize)),
+                (SIMD3<Float>(0, halfSize, 0), SIMD3<Float>(0, 0, halfSize))
+            ]
             let col = i % atlasSide
             let row = i / atlasSide
             let uv = SIMD2<Float>((Float(col) + 0.5) / Float(atlasSide), 1.0 - (Float(row) + 0.5) / Float(atlasSide))
-            uvs.append(contentsOf: [uv, uv, uv, uv])
             if hasRGB {
                 atlasColors[row * atlasSide + col] = mesh.vertexColors[i]
+            }
+            for (ax, ay) in planes {
+                let base = UInt32(positions.count)
+                positions.append(p - ax - ay)
+                positions.append(p + ax - ay)
+                positions.append(p + ax + ay)
+                positions.append(p - ax + ay)
+                indices.append(contentsOf: [base, base + 1, base + 2, base, base + 2, base + 3,
+                                            base, base + 2, base + 1, base, base + 3, base + 2])
+                uvs.append(contentsOf: [uv, uv, uv, uv])
             }
         }
 

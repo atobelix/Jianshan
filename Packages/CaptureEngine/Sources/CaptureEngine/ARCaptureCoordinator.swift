@@ -67,7 +67,8 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     private let tagDetector: any FiducialTargetDetector = VisionAprilTagDetector()
     private let depthEstimator = OrientedDepthEstimator()
     private let onlineScale = OnlineScaleTracker(emaAlpha: 0.35)
-    private let liveFusion = TSDFFusionEngine(voxelSize: 0.04, maxChunks: 4096)
+    private let liveFusion = TSDFFusionEngine(voxelSize: 0.025, maxChunks: 6144)
+    private let liveCIContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     private let motionManager = CMMotionManager()
     private let impactCapture = UIImpactFeedbackGenerator(style: .light)
     private let impactWarning = UIImpactFeedbackGenerator(style: .medium)
@@ -321,7 +322,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
 
     private func shouldTriggerLiveDepth(current: simd_float4x4, last: simd_float4x4?, lastTime: Date) -> Bool {
         let elapsed = Date().timeIntervalSince(lastTime)
-        if elapsed < 0.33 { return false }
+        if elapsed < 0.18 { return false }
         guard let last else { return true }
         let p0 = SIMD3<Float>(last.columns.3.x, last.columns.3.y, last.columns.3.z)
         let p1 = SIMD3<Float>(current.columns.3.x, current.columns.3.y, current.columns.3.z)
@@ -329,8 +330,8 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         let f0 = -SIMD3<Float>(last.columns.2.x, last.columns.2.y, last.columns.2.z)
         let f1 = -SIMD3<Float>(current.columns.2.x, current.columns.2.y, current.columns.2.z)
         let angleDeg = acos(simd_clamp(simd_dot(simd_normalize(f0), simd_normalize(f1)), -1.0, 1.0)) * 180.0 / .pi
-        if trans >= 0.05 || angleDeg >= 5.0 { return true }
-        return elapsed >= 2.0 // Stationary throttle < 0.5 Hz
+        if trans >= 0.025 || angleDeg >= 2.5 { return true }
+        return elapsed >= 0.65
     }
 
     private func scheduleLiveDepthFusion(frame: ARFrame, gravity: SIMD3<Float>) {
@@ -345,12 +346,20 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         let orientCode = OrientedDepthEstimator.orientationCode(fromGravity: gravity)
         let lidarDepthMap = frame.smoothedSceneDepth?.depthMap
         let anchors = pointTracker.verifiedPoints(maxCount: 400)
+        // Bootstrap raw ARKit points during the first second before 3-frame verified anchors accumulate
+        let rawFallbackPoints: [SIMD3<Float>] = anchors.count < 8 ? Array((frame.rawFeaturePoints?.points ?? []).prefix(200)) : []
 
-        // Copy lightweight JPEG/CIImage synchronously so ARFrame's CVPixelBuffer is released immediately
+        let imgW = Float(CVPixelBufferGetWidth(frame.capturedImage))
+        let imgH = Float(CVPixelBufferGetHeight(frame.capturedImage))
+
+        // Fast GPU downsample directly from CVPixelBuffer -> small CGImage (~5ms, avoids 200ms HEIC encode/decode)
         let ciCopy: CIImage?
         if lidarDepthMap == nil {
-            if let encoded = try? DiskWriterActor.encodeFrameData(pixelBuffer: frame.capturedImage, needsThumbnail: false).imageData {
-                ciCopy = CIImage(data: encoded)
+            let rawCI = CIImage(cvPixelBuffer: frame.capturedImage)
+            let scale = min(1.0, 640.0 / max(Double(imgW), 1.0))
+            let scaled = scale < 0.99 ? rawCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : rawCI
+            if let cg = liveCIContext.createCGImage(scaled, from: scaled.extent) {
+                ciCopy = CIImage(cgImage: cg)
             } else {
                 ciCopy = nil
             }
@@ -373,8 +382,6 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             }
             CVPixelBufferUnlockBaseAddress(dMap, .readOnly)
         }
-        let imgW = Float(CVPixelBufferGetWidth(frame.capturedImage))
-        let imgH = Float(CVPixelBufferGetHeight(frame.capturedImage))
 
         Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
@@ -393,10 +400,15 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
                     cx: intrinsics.columns.2.x * sx, cy: intrinsics.columns.2.y * sy,
                     isLiDAR: true
                 )
-            } else if let ciCopy, let disp = self.depthEstimator.estimateDisparity(ciImage: ciCopy, orientationCode: orientCode) {
+            } else if let ciCopy, let rawDisp = self.depthEstimator.estimateDisparity(ciImage: ciCopy, orientationCode: orientCode) {
+                // Preserve full ARKit sensor dimensions so cached Float16 disparity aligns 1:1 with camera.intrinsics
+                let disp = DisparityMap(
+                    width: rawDisp.width, height: rawDisp.height, values: rawDisp.values,
+                    sensorWidth: Int(imgW), sensorHeight: Int(imgH)
+                )
                 self.withState { self.latestCachedDisparity = disp }
-                let sx = Float(disp.width) / Float(max(1, disp.sensorWidth))
-                let sy = Float(disp.height) / Float(max(1, disp.sensorHeight))
+                let sx = Float(disp.width) / max(imgW, 1)
+                let sy = Float(disp.height) / max(imgH, 1)
                 let fx = intrinsics.columns.0.x * sx, fy = intrinsics.columns.1.y * sy
                 let cx = intrinsics.columns.2.x * sx, cy = intrinsics.columns.2.y * sy
                 let w2c = camTransform.inverse
@@ -412,6 +424,20 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
                     let d = Double(MetricScaleLockSolver.sampleBilinear(disp, u: u, v: v))
                     if d.isFinite && d > 1e-4 {
                         pairs.append((d, 1.0 / zM, Double(min(pt.observations, 12)) / 12.0))
+                    }
+                }
+                if pairs.count < 6 && !rawFallbackPoints.isEmpty {
+                    for p in rawFallbackPoints {
+                        let camH = w2c * SIMD4<Float>(p.x, p.y, p.z, 1.0)
+                        let zM = Double(-camH.z)
+                        guard zM > 0.30 && zM < 5.5 else { continue }
+                        let u = camH.x * fx / Float(zM) + cx
+                        let v = -camH.y * fy / Float(zM) + cy
+                        guard u >= 2 && u < Float(disp.width - 2) && v >= 2 && v < Float(disp.height - 2) else { continue }
+                        let d = Double(MetricScaleLockSolver.sampleBilinear(disp, u: u, v: v))
+                        if d.isFinite && d > 1e-4 {
+                            pairs.append((d, 1.0 / zM, 0.25))
+                        }
                     }
                 }
                 guard let (alpha, beta) = await self.onlineScale.update(disparityPairs: pairs) else { return }
