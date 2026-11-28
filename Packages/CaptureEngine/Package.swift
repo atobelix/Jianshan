@@ -11,12 +11,19 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../JianshanDomain"),
-        .package(path: "../GeodesyEngine")
+        .package(path: "../GeodesyEngine"),
+        .package(path: "../SpatialFusionCore"),
+        .package(path: "../DepthKit")
     ],
     targets: [
         .target(
             name: "CaptureEngine",
-            dependencies: ["JianshanDomain", "GeodesyEngine"],
+            dependencies: [
+                "JianshanDomain",
+                "GeodesyEngine",
+                "SpatialFusionCore",
+                "DepthKit"
+            ],
             path: "Sources/CaptureEngine"
         )
     ]

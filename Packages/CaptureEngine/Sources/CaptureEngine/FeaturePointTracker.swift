@@ -1,6 +1,7 @@
 import Foundation
 import CoreVideo
 import simd
+import JianshanDomain
 
 /// Multi-view cross-validated 3D feature point with running Welford position statistics and RGB color.
 public struct VerifiedColoredPoint: Sendable, Equatable {
@@ -25,6 +26,8 @@ public final class FeaturePointTracker: @unchecked Sendable {
         var m2: Float
         var colorSum: SIMD3<Float>
         var colorCount: Int
+        var camMin: SIMD3<Float>
+        var camMax: SIMD3<Float>
         var lastFrameIndex: Int
         var isVerified: Bool
     }
@@ -39,6 +42,8 @@ public final class FeaturePointTracker: @unchecked Sendable {
     private var coveredCells: Set<CellKey> = []
     private var verifiedCount: Int = 0
     private var ingestSequence: Int = 0
+    private var lastCameraPos: SIMD3<Float>?
+    private var totalVIOPathLength: Double = 0.0
 
     private let minObservations: Int
     private let maxStdDevMeters: Float
@@ -62,6 +67,15 @@ public final class FeaturePointTracker: @unchecked Sendable {
         coveredCells.removeAll(keepingCapacity: false)
         verifiedCount = 0
         ingestSequence = 0
+        lastCameraPos = nil
+        totalVIOPathLength = 0.0
+    }
+
+    /// Returns accumulated VIO translation path length in meters (used by non-blocking baseline progress arc).
+    public func vioPathLengthMeters() -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return totalVIOPathLength
     }
 
     /// O(1) telemetry snapshot safe to call from any thread without scanning all tracked points.
@@ -114,6 +128,11 @@ public final class FeaturePointTracker: @unchecked Sendable {
 
         lock.lock()
         defer { lock.unlock() }
+        if let prev = lastCameraPos {
+            let step = Double(simd_distance(prev, camPos))
+            if step > 0.002 && step < 1.5 { totalVIOPathLength += step }
+        }
+        lastCameraPos = camPos
         ingestSequence += 1
         let seq = ingestSequence
 
@@ -137,6 +156,8 @@ public final class FeaturePointTracker: @unchecked Sendable {
                 }
                 state.count += 1
                 state.lastFrameIndex = seq
+                state.camMin = simd_min(state.camMin, camPos)
+                state.camMax = simd_max(state.camMax, camPos)
                 let delta = pt - state.mean
                 state.mean += delta / Float(state.count)
                 let delta2 = pt - state.mean
@@ -166,6 +187,8 @@ public final class FeaturePointTracker: @unchecked Sendable {
                     m2: 0.0,
                     colorSum: sampledRGB ?? .zero,
                     colorCount: sampledRGB != nil ? 1 : 0,
+                    camMin: camPos,
+                    camMax: camPos,
                     lastFrameIndex: seq,
                     isVerified: false
                 )
@@ -206,6 +229,67 @@ public final class FeaturePointTracker: @unchecked Sendable {
             if result.count >= limit { break }
         }
         return result
+    }
+
+    /// Exports baseline- and stability-weighted scale prior anchors for `DepthKit.MetricScaleLockSolver`
+    /// and Cloud COLMAP (`raw_capture/scale_priors.bin`, RFC v2.0 §5.2.1).
+    public func exportScalePriorBundle(
+        hasLiDARDepth: Bool = false,
+        horizontalPlaneHeights: [Double] = [],
+        aprilTagObservations: [AprilTagScaleObservation] = [],
+        maxAnchors: Int = 2500
+    ) -> ScalePriorBundle {
+        lock.lock()
+        defer { lock.unlock() }
+        var anchors: [ScalePriorAnchor] = []
+        anchors.reserveCapacity(min(tracks.count, maxAnchors))
+
+        for (id, state) in tracks {
+            guard state.count >= 4 else { continue }
+            let variance = state.m2 / Float(max(1, state.count - 1))
+            let stdDev = sqrt(max(0, variance))
+            guard stdDev <= 0.045 else { continue }
+            let baseline = simd_distance(state.camMin, state.camMax)
+            guard baseline >= 0.06 else { continue }
+
+            let obsFactor = min(Float(state.count), 20.0) / 20.0
+            let baseFactor = min(baseline, 0.50) / 0.50
+            let varFactor = 1.0 / (1.0 + (stdDev / 0.02) * (stdDev / 0.02))
+            let weight = obsFactor * baseFactor * varFactor
+
+            let rgb: [UInt8]
+            if state.colorCount > 0 {
+                let avg = state.colorSum / Float(state.colorCount)
+                rgb = [
+                    UInt8(clamping: Int(avg.x.rounded())),
+                    UInt8(clamping: Int(avg.y.rounded())),
+                    UInt8(clamping: Int(avg.z.rounded()))
+                ]
+            } else {
+                rgb = [148, 152, 146]
+            }
+            anchors.append(ScalePriorAnchor(
+                id: id,
+                position: [Double(state.mean.x), Double(state.mean.y), Double(state.mean.z)],
+                color: rgb,
+                observations: state.count,
+                stdDevMeters: stdDev,
+                maxBaselineMeters: baseline,
+                weight: weight
+            ))
+        }
+        anchors.sort { $0.weight > $1.weight }
+        if anchors.count > maxAnchors {
+            anchors = Array(anchors.prefix(maxAnchors))
+        }
+        return ScalePriorBundle(
+            schemaVersion: 2,
+            hasLiDARDepth: hasLiDARDepth,
+            totalVIOPathLengthMeters: totalVIOPathLength,
+            anchors: anchors,
+            horizontalPlaneHeights: horizontalPlaneHeights,
+            aprilTagObservations: aprilTagObservations
+        )
     }
 
     private func sampleRGB(

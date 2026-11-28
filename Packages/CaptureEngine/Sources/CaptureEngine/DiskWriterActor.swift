@@ -67,12 +67,28 @@ public actor DiskWriterActor {
         angularVelocity: Double,
         estimatedOverlap: Double,
         focusLensPosition: Float,
+        exposureDuration: Double? = nil,
+        exposureOffset: Float? = nil,
+        captureOrientationCode: Int? = nil,
+        depthCacheData: Data? = nil,
         to project: TerrainProject
     ) async throws -> (TerrainProject, KeyframeMeta) {
         let index = nextIndex
         nextIndex += 1
 
         let filename = String(format: "%04d.heic", index)
+        var depthRel: String?
+        if let depthCacheData {
+            let bundleURL = await projectStore.projectBundleURL(for: project)
+            let depthsDir = bundleURL.appendingPathComponent("raw_capture/depths", isDirectory: true)
+            try? FileManager.default.createDirectory(at: depthsDir, withIntermediateDirectories: true)
+            let dName = String(format: "%04d_disp.f16", index)
+            let dURL = depthsDir.appendingPathComponent(dName)
+            if (try? depthCacheData.write(to: dURL, options: .atomic)) != nil {
+                depthRel = dName
+            }
+        }
+
         let meta = KeyframeMeta(
             index: index,
             timestamp: Date(),
@@ -83,7 +99,12 @@ public actor DiskWriterActor {
             sharpnessScore: sharpnessScore,
             angularVelocityRadPerSec: angularVelocity,
             estimatedOverlap: estimatedOverlap,
-            focusLensPosition: focusLensPosition
+            focusLensPosition: focusLensPosition,
+            schemaVersion: 2,
+            exposureDuration: exposureDuration,
+            exposureOffset: exposureOffset,
+            depthCacheFilename: depthRel,
+            captureOrientationCode: captureOrientationCode
         )
 
         var updatedProject = try await projectStore.appendKeyframe(meta, imageData: imageData, to: project)

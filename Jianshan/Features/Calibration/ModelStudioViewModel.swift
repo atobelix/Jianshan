@@ -33,6 +33,7 @@ public final class ModelStudioViewModel {
     public var showingScaleBarPrompt = false
     public var measureStartPoint: [Double]?
     public var measuredDistanceMeters: Double?
+    public var measuredUncertaintyMeters: Double?
 
     public var contourInterval: Float = 0.5
     public var showContours: Bool = true
@@ -136,11 +137,16 @@ public final class ModelStudioViewModel {
                 let pA = calibration.transform?.apply(to: start) ?? start
                 let pB = calibration.transform?.apply(to: reading.localPoint) ?? reading.localPoint
                 let dx = pB[0] - pA[0], dy = pB[1] - pA[1], dz = pB[2] - pA[2]
-                measuredDistanceMeters = sqrt(dx * dx + dy * dy + dz * dz)
+                let dist = sqrt(dx * dx + dy * dy + dz * dz)
+                measuredDistanceMeters = dist
+                let relUnc = project.scaleConfidenceTier?.defaultRelativeUncertainty ?? 0.05
+                let baseRMS = project.scaleVerificationRMSMeters ?? 0.0
+                measuredUncertaintyMeters = max(baseRMS, dist * relUnc)
                 sceneController.renderMeasurementLine(from: start, to: reading.localPoint)
                 measureStartPoint = nil
             } else {
                 measuredDistanceMeters = nil
+                measuredUncertaintyMeters = nil
                 measureStartPoint = reading.localPoint
                 sceneController.renderMeasurementLine(from: reading.localPoint, to: nil)
             }
@@ -169,17 +175,50 @@ public final class ModelStudioViewModel {
             interactionMode = .probe
         }
         do {
+            // Evaluate baseline in current calibrated space if a transform already exists,
+            // then compose the incremental scale factor into calibration.transform so measurements update immediately.
+            let p0 = calibration.transform?.apply(to: scaleBarPoints[0]) ?? scaleBarPoints[0]
+            let p1 = calibration.transform?.apply(to: scaleBarPoints[1]) ?? scaleBarPoints[1]
             let factor = try umeyama.solveKnownBaselineScale(
-                pointA: scaleBarPoints[0],
-                pointB: scaleBarPoints[1],
+                pointA: p0,
+                pointB: p1,
                 knownDistanceMeters: distanceMeters
             )
+            let newTransform: Transform7P
+            if let existing = calibration.transform {
+                newTransform = Transform7P(
+                    scale: existing.scale * factor,
+                    rotation: existing.rotation,
+                    translation: existing.translation.map { $0 * factor },
+                    rmseMeters: max(0.005, distanceMeters * 0.01),
+                    perPointResiduals: existing.perPointResiduals
+                )
+            } else {
+                newTransform = Transform7P(
+                    scale: factor,
+                    rotation: [
+                        [1.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        [0.0, 0.0, 1.0]
+                    ],
+                    translation: [0.0, 0.0, 0.0],
+                    rmseMeters: max(0.005, distanceMeters * 0.01),
+                    perPointResiduals: [:]
+                )
+            }
+            calibration.transform = newTransform
+            calibration.updatedAt = Date()
+            try await container.projectStore.saveCalibration(calibration, for: project)
+            sceneController.setCalibrationTransform(newTransform)
+
             var updated = project
-            updated.accuracyStatus = .relativeScale(scaleUncertaintyPercent: 1.5)
+            updated.accuracyStatus = .relativeScale(scaleUncertaintyPercent: 1.0)
+            updated.scaleConfidenceTier = .tierA
+            updated.scaleVerificationRMSMeters = newTransform.rmseMeters
             updated.updatedAt = Date()
             try await container.projectStore.saveProject(updated)
             self.project = updated
-            statusMessage = String(format: "比例尺定标完成 (s = %.3f)", factor)
+            statusMessage = String(format: "比例尺定标已生效 (s = %.3f)", newTransform.scale)
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -188,6 +227,7 @@ public final class ModelStudioViewModel {
     public func clearMeasurement() {
         measureStartPoint = nil
         measuredDistanceMeters = nil
+        measuredUncertaintyMeters = nil
         sceneController.clearMeasurementLine()
     }
 

@@ -91,6 +91,12 @@ public struct TerrainProject: Identifiable, Codable, Sendable, Equatable {
     public var elevationMin: Double?
     public var elevationMax: Double?
     public var rawCacheBytes: Int64
+    /// Schema version (nil or 1 = legacy v0.0.2, 2 = v0.1.0).
+    public var schemaVersion: Int?
+    /// Explicit 4-tier metric scale confidence level.
+    public var scaleConfidenceTier: ScaleConfidenceTier?
+    /// Verified metric RMS error against VIO/AprilTag/RTK anchors (meters).
+    public var scaleVerificationRMSMeters: Double?
 
     public init(
         id: UUID = UUID(),
@@ -107,7 +113,10 @@ public struct TerrainProject: Identifiable, Codable, Sendable, Equatable {
         thumbnailRelativePath: String? = nil,
         elevationMin: Double? = nil,
         elevationMax: Double? = nil,
-        rawCacheBytes: Int64 = 0
+        rawCacheBytes: Int64 = 0,
+        schemaVersion: Int? = 2,
+        scaleConfidenceTier: ScaleConfidenceTier? = nil,
+        scaleVerificationRMSMeters: Double? = nil
     ) {
         self.id = id
         self.name = name
@@ -127,5 +136,8 @@ public struct TerrainProject: Identifiable, Codable, Sendable, Equatable {
         self.elevationMin = elevationMin
         self.elevationMax = elevationMax
         self.rawCacheBytes = rawCacheBytes
+        self.schemaVersion = schemaVersion
+        self.scaleConfidenceTier = scaleConfidenceTier
+        self.scaleVerificationRMSMeters = scaleVerificationRMSMeters
     }
 }

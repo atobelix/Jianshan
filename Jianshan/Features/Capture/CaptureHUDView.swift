@@ -1,25 +1,22 @@
 import SwiftUI
-import ARKit
-import RealityKit
 import JianshanDomain
 import CaptureEngine
 
-struct ARCameraContainerView: UIViewRepresentable {
+struct LiveScanMetalContainerView: UIViewRepresentable {
     let coordinator: ARCaptureCoordinator
 
-    func makeUIView(context: Context) -> ARView {
-        let view = ARView(frame: .zero)
-        coordinator.attachARView(view)
+    func makeUIView(context: Context) -> LiveScanMetalView {
+        let view = LiveScanMetalView(frame: .zero)
+        coordinator.attachMetalView(view)
         return view
     }
 
-    func updateUIView(_ uiView: ARView, context: Context) {}
+    func updateUIView(_ uiView: LiveScanMetalView, context: Context) {}
 }
 
-/// Minimalist Apple-HIG capture HUD:
-/// - Clean safe-area top bar (Close / Frames + Verified Coverage / Done)
-/// - External RTK indicator shown ONLY when a real BLE/TCP RTK receiver is active
-/// - Single centered shutter button (auto-locks intrinsics & auto-captures keyframes)
+/// Minimalist Apple-HIG capture HUD over the single-MTKView live scan renderer (RFC v2.0 §5.1.4-5.1.5):
+/// - Fullscreen YCbCr camera + Stencil blue-veil erasure + Barycentric AA 1px wireframe (zero ARView)
+/// - Non-blocking top baseline progress arc (Review J) + AE/AWB exposure lock toggle (Review R5)
 public struct CaptureHUDView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var viewModel: CaptureHUDViewModel
@@ -43,7 +40,7 @@ public struct CaptureHUDView: View {
 
     public var body: some View {
         ZStack {
-            ARCameraContainerView(coordinator: viewModel.coordinator)
+            LiveScanMetalContainerView(coordinator: viewModel.coordinator)
                 .ignoresSafeArea()
 
             VStack(spacing: 0) {
@@ -51,24 +48,22 @@ public struct CaptureHUDView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
 
-                if !viewModel.isPlaneCalibrated {
-                    Label("左右缓慢移动手机以校准平面与真实尺度", systemImage: "viewfinder")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.top, 10)
-                        .transition(.opacity)
-                } else if !viewModel.isRecording {
-                    Label("平面尺度已校准 · 点击快门开始扫描", systemImage: "checkmark.circle.fill")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.teal)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(.top, 10)
-                        .transition(.opacity)
+                // Non-blocking VIO baseline calibration progress bar (Review Item J)
+                if viewModel.baselineProgress < 0.99 {
+                    HStack(spacing: 8) {
+                        ProgressView(value: viewModel.baselineProgress)
+                            .tint(.teal)
+                            .frame(width: 72)
+                        Text("缓慢平移以锁定米制尺度 \(Int(viewModel.baselineProgress * 100))%")
+                            .font(.caption2.weight(.medium))
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.top, 10)
+                    .transition(.opacity)
                 }
 
                 Spacer()
@@ -104,7 +99,7 @@ public struct CaptureHUDView: View {
     }
 
     private var topBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button {
                 Task {
                     _ = await viewModel.stopAndFlush()
@@ -119,9 +114,9 @@ public struct CaptureHUDView: View {
 
             Spacer(minLength: 4)
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Circle()
-                    .fill(viewModel.estimatedOverlap >= 0.60 ? Color.green : Color.yellow)
+                    .fill(viewModel.isPlaneCalibrated ? Color.green : Color.yellow)
                     .frame(width: 8, height: 8)
                 Text("\(viewModel.capturedFrames) 帧")
                     .monospacedDigit()
@@ -140,10 +135,21 @@ public struct CaptureHUDView: View {
             }
             .font(.caption.weight(.semibold))
             .frame(height: 40)
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 12)
             .background(.ultraThinMaterial, in: Capsule())
 
-            Spacer(minLength: 4)
+            Button {
+                viewModel.toggleExposureLock()
+            } label: {
+                Image(systemName: viewModel.isExposureLocked ? "lock.fill" : "sun.max")
+                    .font(.system(size: 14, weight: .semibold))
+                    .frame(width: 36, height: 36)
+                    .background(
+                        viewModel.isExposureLocked ? AnyShapeStyle(Color.teal) : AnyShapeStyle(.ultraThinMaterial),
+                        in: Circle()
+                    )
+                    .foregroundStyle(viewModel.isExposureLocked ? .black : .white)
+            }
 
             Button {
                 Task {
@@ -154,7 +160,7 @@ public struct CaptureHUDView: View {
                 Text("完成")
                     .font(.subheadline.weight(.semibold))
                     .frame(height: 40)
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 14)
                     .background(Color.teal, in: Capsule())
                     .foregroundStyle(.black)
             }
@@ -183,7 +189,7 @@ public struct CaptureHUDView: View {
                 }
             }
 
-            Text(viewModel.isRecording ? "缓步移动扫描中 · 点击暂停" : "点击开始自动采集")
+            Text(viewModel.isRecording ? "扫描中 · 蓝膜擦除处为已覆盖空间" : "点击开始采集（随时可拍）")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.white.opacity(0.85))
                 .padding(.horizontal, 12)

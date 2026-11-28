@@ -44,7 +44,7 @@ public struct ModelStudioView: View {
                     HStack(spacing: 10) {
                         Image(systemName: "ruler.fill")
                             .foregroundStyle(.teal)
-                        Text(dist < 1.0 ? String(format: "%.1f cm", dist * 100.0) : String(format: "%.3f m", dist))
+                        Text(formattedDistance(dist, uncertainty: viewModel.measuredUncertaintyMeters))
                             .font(.headline.weight(.bold))
                             .monospacedDigit()
                         Button {
@@ -134,6 +134,20 @@ public struct ModelStudioView: View {
                     Task { await viewModel.applyKnownScaleBar(distanceMeters: meters) }
                 }
             }
+        }
+    }
+
+    private func formattedDistance(_ meters: Double, uncertainty: Double?) -> String {
+        if meters < 1.0 {
+            if let u = uncertainty, u > 0.001 {
+                return String(format: "%.1f ± %.1f cm", meters * 100.0, u * 100.0)
+            }
+            return String(format: "%.1f cm", meters * 100.0)
+        } else {
+            if let u = uncertainty, u > 0.001 {
+                return String(format: "%.2f ± %.2f m", meters, u)
+            }
+            return String(format: "%.3f m", meters)
         }
     }
 

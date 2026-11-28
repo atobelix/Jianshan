@@ -11,13 +11,23 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../JianshanDomain"),
-        .package(path: "../ProjectStorage")
+        .package(path: "../ProjectStorage"),
+        .package(path: "../SpatialFusionCore"),
+        .package(path: "../DepthKit")
     ],
     targets: [
         .target(
             name: "ReconstructionEngine",
-            dependencies: ["JianshanDomain", "ProjectStorage"],
-            path: "Sources/ReconstructionEngine"
+            dependencies: [
+                "JianshanDomain",
+                "ProjectStorage",
+                "SpatialFusionCore",
+                "DepthKit"
+            ],
+            path: "Sources/ReconstructionEngine",
+            cSettings: [
+                .define("ACCELERATE_NEW_LAPACK")
+            ]
         )
     ]
 )

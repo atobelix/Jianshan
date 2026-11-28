@@ -16,6 +16,9 @@ public final class CaptureHUDViewModel {
     public var rtkFixQuality: RTKFixQuality = .invalid
     public var detectedTagCount: Int = 0
     public var isPlaneCalibrated = false
+    public var baselineProgress: Double = 0.0
+    public var activeLiveChunks: Int = 0
+    public var isExposureLocked = false
 
     public let coordinator = ARCaptureCoordinator()
     private let projectStore: any ProjectStore
@@ -44,6 +47,9 @@ public final class CaptureHUDViewModel {
                 self.coverageAreaSqMeters = telemetry.coverageAreaSqMeters
                 self.detectedTagCount = telemetry.detectedTagIDs.count
                 self.isPlaneCalibrated = telemetry.isPlaneCalibrated
+                self.baselineProgress = telemetry.baselineProgress
+                self.activeLiveChunks = telemetry.activeLiveChunks
+                self.isExposureLocked = telemetry.isExposureLocked
             }
         }
         coordinator.onProjectUpdated = { [weak self] updated in
@@ -82,5 +88,9 @@ public final class CaptureHUDViewModel {
     public func toggleRecording() {
         isRecording.toggle()
         coordinator.setRecording(isRecording)
+    }
+
+    public func toggleExposureLock() {
+        coordinator.toggleExposureLock()
     }
 }
