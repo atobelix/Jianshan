@@ -125,9 +125,19 @@ public final class ModelStudioViewModel {
 
     public func handleCanvasTap(at screenPoint: CGPoint) {
         guard !isReconstructing else { return }
-        guard let reading = sceneController.probeElevation(at: screenPoint) else {
+        guard let reading = sceneController.probeElevation(at: screenPoint, snapToVertex: interactionMode == .measureDistance) else {
             return
         }
+        applyProbeReading(reading)
+    }
+
+    /// Screen-center crosshair measurement trigger (Review Item H: zero finger occlusion + BVH vertex snap).
+    public func captureCrosshairPoint() {
+        guard !isReconstructing, let reading = sceneController.probeScreenCenter(snapToVertex: true) else { return }
+        applyProbeReading(reading)
+    }
+
+    private func applyProbeReading(_ reading: ElevationProbeReading) {
 
         switch interactionMode {
         case .probe:
@@ -320,7 +330,8 @@ public final class ModelStudioViewModel {
             self.sceneController.setCalibrationTransform(updatedRecord.transform)
             self.sceneController.renderControlPointPins(updatedRecord.controlPoints)
 
-            if let transform = updatedRecord.transform, let rawMesh = try await loadCurrentRawMesh() {
+            if let transform = updatedRecord.transform,
+               let rawMesh = try await ModelStudioExporter.loadCurrentRawMesh(project: finalProject, loadedMesh: sceneController.loadedMesh, container: container) {
                 let calibratedMesh = rawMesh.applying(transform)
                 let bundle = await container.projectStore.projectBundleURL(for: finalProject)
                 let relPath = "reconstruction/model_calibrated.ply"
@@ -361,74 +372,19 @@ public final class ModelStudioViewModel {
     public func exportDeliverable(format: ElevationExportFormat) async {
         errorMessage = nil
         do {
-            let bundle = await container.projectStore.projectBundleURL(for: project)
-            let exportsDir = bundle.appendingPathComponent("exports", isDirectory: true)
-            try FileManager.default.createDirectory(at: exportsDir, withIntermediateDirectories: true)
-            let filename = "\(project.name)_\(format.rawValue).\(format.fileExtension)"
-            let outURL = exportsDir.appendingPathComponent(filename)
-
-            switch format {
-            case .las:
-                guard let mesh = try await loadBestMeshForExport() else {
-                    throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到可导出的点云或模型文件。"])
-                }
-                let res = try container.exporters.exportLAS12(points: mesh.vertices, colors: mesh.vertexColors, to: outURL)
-                exportedFileURL = res.url
-            case .dxf:
-                guard let mesh = try await loadBestMeshForExport() else {
-                    throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到可提取等高线的三维网格。"])
-                }
-                let elevAxis = project.calibratedModelRelativePath != nil ? 2 : 1
-                exportedFileURL = try container.exporters.exportDXFContours(
-                    from: mesh,
-                    interval: Double(contourInterval),
-                    elevationAxis: elevAxis,
-                    to: outURL
-                )
-            case .obj:
-                guard let mesh = try await loadBestMeshForExport() else {
-                    throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到可导出的三维网格。"])
-                }
-                exportedFileURL = try container.exporters.exportOBJ(mesh: mesh, to: outURL)
-            case .usdz:
-                guard let rel = project.rawModelRelativePath, rel.hasSuffix(".usdz") else {
-                    throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "当前项目尚未生成 USDZ 模型。"])
-                }
-                let srcURL = bundle.appendingPathComponent(rel)
-                try? FileManager.default.removeItem(at: outURL)
-                try FileManager.default.copyItem(at: srcURL, to: outURL)
-                exportedFileURL = outURL
-            case .pdfReport:
-                exportedFileURL = try container.exporters.exportAccuracyReport(
-                    project: project,
-                    calibration: calibration,
-                    to: outURL
-                )
-            }
-            statusMessage = "已导出：\(filename)"
+            let result = try await ModelStudioExporter.export(
+                format: format,
+                project: project,
+                calibration: calibration,
+                contourInterval: contourInterval,
+                loadedMesh: sceneController.loadedMesh,
+                container: container
+            )
+            exportedFileURL = result.url
+            statusMessage = "已导出：\(result.filename)"
         } catch {
             JianshanLog.storage.error("Export failed (\(format.rawValue, privacy: .public)): \(error.localizedDescription, privacy: .public)")
             errorMessage = error.localizedDescription
         }
-    }
-
-    private func loadCurrentRawMesh() async throws -> TerrainMesh? {
-        if let loaded = sceneController.loadedMesh { return loaded }
-        let bundle = await container.projectStore.projectBundleURL(for: project)
-        for rel in [project.rawModelRelativePath, project.previewCloudRelativePath].compactMap({ $0 }) {
-            let url = bundle.appendingPathComponent(rel)
-            if url.pathExtension.lowercased() == "ply" { return try container.meshIO.readPLY(from: url) }
-            if url.pathExtension.lowercased() == "obj" { return try container.meshIO.readOBJ(from: url) }
-        }
-        return nil
-    }
-
-    private func loadBestMeshForExport() async throws -> TerrainMesh? {
-        let bundle = await container.projectStore.projectBundleURL(for: project)
-        if let calRel = project.calibratedModelRelativePath {
-            let url = bundle.appendingPathComponent(calRel)
-            if FileManager.default.fileExists(atPath: url.path) { return try container.meshIO.readPLY(from: url) }
-        }
-        return try await loadCurrentRawMesh()
     }
 }

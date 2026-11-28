@@ -184,15 +184,37 @@ public struct TerrainMeshIO: Sendable {
         )
     }
 
-    public func writeOBJ(_ mesh: TerrainMesh, to url: URL) throws {
-        var lines: [String] = ["# Jianshan Calibrated Terrain Mesh"]
+    public func writeOBJ(
+        _ mesh: TerrainMesh,
+        to url: URL,
+        perTriangleUVs: [Float]? = nil,
+        textureFilename: String? = nil
+    ) throws {
+        var lines: [String] = ["# Jianshan Calibrated Spatial Mesh"]
         if let gw = mesh.gridWidth, let gh = mesh.gridHeight {
             lines.append("# grid \(gw) \(gh)")
         }
-        lines.reserveCapacity(mesh.vertices.count + mesh.triangles.count + 4)
+        let hasUV = (perTriangleUVs != nil && perTriangleUVs!.count == mesh.triangles.count * 6 && textureFilename != nil)
+        if hasUV, let texName = textureFilename {
+            let mtlURL = url.deletingPathExtension().appendingPathExtension("mtl")
+            let mtlContent = """
+            newmtl spatial_photo
+            Ka 1.000 1.000 1.000
+            Kd 1.000 1.000 1.000
+            Ks 0.000 0.000 0.000
+            d 1.0
+            illum 1
+            map_Kd \(texName)
+            """
+            try (mtlContent + "\n").write(to: mtlURL, atomically: true, encoding: .utf8)
+            lines.append("mtllib \(mtlURL.lastPathComponent)")
+            lines.append("usemtl spatial_photo")
+        }
+
+        lines.reserveCapacity(mesh.vertices.count + mesh.triangles.count * (hasUV ? 4 : 1) + 8)
         let includeRGB = mesh.hasRGBColors
         for (idx, v) in mesh.vertices.enumerated() {
-            if includeRGB {
+            if includeRGB && !hasUV {
                 let c = mesh.vertexColors[idx]
                 lines.append(String(
                     format: "v %.6f %.6f %.6f %.4f %.4f %.4f",
@@ -203,8 +225,21 @@ public struct TerrainMeshIO: Sendable {
                 lines.append(String(format: "v %.6f %.6f %.6f", v[0], v[1], v[2]))
             }
         }
-        for (a, b, c) in mesh.triangles {
-            lines.append("f \(a + 1) \(b + 1) \(c + 1)")
+        if hasUV, let uvs = perTriangleUVs {
+            for ti in 0..<mesh.triangles.count {
+                let b = ti * 6
+                lines.append(String(format: "vt %.6f %.6f", uvs[b], uvs[b + 1]))
+                lines.append(String(format: "vt %.6f %.6f", uvs[b + 2], uvs[b + 3]))
+                lines.append(String(format: "vt %.6f %.6f", uvs[b + 4], uvs[b + 5]))
+            }
+            for (ti, (a, b, c)) in mesh.triangles.enumerated() {
+                let t0 = ti * 3 + 1
+                lines.append("f \(a + 1)/\(t0) \(b + 1)/\(t0 + 1) \(c + 1)/\(t0 + 2)")
+            }
+        } else {
+            for (a, b, c) in mesh.triangles {
+                lines.append("f \(a + 1) \(b + 1) \(c + 1)")
+            }
         }
         try (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
     }

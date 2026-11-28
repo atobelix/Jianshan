@@ -1,58 +1,43 @@
 import Foundation
-import BackgroundTasks
+import CoreGraphics
+import ImageIO
 import simd
 import JianshanDomain
 import ProjectStorage
-#if canImport(RealityKit)
-import RealityKit
-#endif
+import SpatialFusionCore
+import DepthKit
 
-/// On-device iOS 17+ 3D spatial reconstructor:
-/// - On non-LiDAR devices (primary path): runs **Trajectory-Ordered 3D TSDF Volumetric Fusion**
-///   powered by Apple's bundled `DepthAnythingV2SmallF16` (ANE), streaming live camera-pose replay
-///   and progressively denser true-color 3D geometry after each keyframe, then extracting a true
-///   3D Surface Nets mesh (preserving chairs, desks, walls, overhangs, and terrain).
-/// - On LiDAR-equipped Pro devices: can also leverage Apple `PhotogrammetrySession`.
+/// On-device iOS 17+ 3D spatial reconstructor (RFC v2.0 §4.2, §5.2–5.4):
+/// - Foreground keep-awake + closed-loop predictive `ThermalPacingScheduler` + stage checkpoints (zero illegal background Metal).
+/// - Stage 1 (`DepthKit`): Reuses cached Float16 keyframe disparity (or runs orientation-corrected ANE inference)
+///   and solves global nonlinear LM scale locking over `scale_priors.bin` (zero TSDF self-bootstrap).
+/// - Stage 2 (`DepthKit`): Narrow-band VIO-baseline multi-view photometric refinement (±12%, 16 hypotheses) + 5x5 flying-pixel erosion.
+/// - Stage 3 (`SpatialFusionCore`): Unified 12B chunk-hashed Metal/CPU TSDF (ray-distance SDF, depth-adaptive truncation,
+///   high-confidence low-weight carving) -> global Surface Nets -> boundary/crease-constrained QEM decimation.
+/// - Stage 4 (`DecoupledTextureBaker`): Uniform-density connected chart UV (4096^2) + Z-buffer occlusion + linear-space harmonization + OBJ/MTL.
 public actor ObjectCaptureReconstructor: TerrainReconstructor {
-    public nonisolated let engineName = "见山 3D 空间体素重建引擎"
+    public nonisolated let engineName = "见山 v0.1.0 空间体素重建引擎"
     public static let backgroundTaskIdentifier = "com.jianshan.reconstruction.processing"
 
-    private static var activeInstance: ObjectCaptureReconstructor?
     private let meshIO = TerrainMeshIO()
     private let sparseMesher = SparseTerrainMeshReconstructor()
-    private let depthEstimator = CoreMLDepthEstimator()
+    private let depthEstimator = OrientedDepthEstimator()
+    private let photoRefiner = MultiViewPhotometricRefiner()
+    private let thermalPacer = ThermalPacingScheduler()
 
     private var activeTask: Task<Void, Never>?
     private var isCancelled = false
 
     public init() {}
 
-    public static func registerBackgroundTask() {
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: backgroundTaskIdentifier, using: nil) { task in
-            task.expirationHandler = {
-                if let active = activeInstance {
-                    Task { await active.cancel() }
-                }
-                task.setTaskCompleted(success: false)
-            }
-            Task {
-                if let active = activeInstance {
-                    await active.awaitCompletion()
-                }
-                task.setTaskCompleted(success: true)
-            }
-        }
-    }
+    /// Kept as a no-op registration hook for App startup compatibility (Review R6: GPU reconstruction runs foreground-only).
+    public static func registerBackgroundTask() {}
 
-    public static func scheduleBackgroundProcessing() {
-        let request = BGProcessingTaskRequest(identifier: backgroundTaskIdentifier)
-        request.requiresExternalPower = false
-        request.requiresNetworkConnectivity = false
-        try? BGTaskScheduler.shared.submit(request)
-    }
-
-    public func awaitCompletion() async {
-        await activeTask?.value
+    public func cancel() async {
+        isCancelled = true
+        activeTask?.cancel()
+        activeTask = nil
+        await thermalPacer.endForegroundSession()
     }
 
     public nonisolated func reconstruct(
@@ -75,13 +60,6 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
 
     private func registerRunningTask(_ task: Task<Void, Never>) {
         self.activeTask = task
-        Self.activeInstance = self
-    }
-
-    public func cancel() async {
-        isCancelled = true
-        activeTask?.cancel()
-        activeTask = nil
     }
 
     private func runSession(
@@ -104,150 +82,235 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
             return
         }
 
-        Self.scheduleBackgroundProcessing()
+        await thermalPacer.beginForegroundSession()
+        defer { Task { await self.thermalPacer.endForegroundSession() } }
 
         let bundleURL = inputFramesDirectory.deletingLastPathComponent().deletingLastPathComponent()
         let previewPLY = bundleURL.appendingPathComponent("reconstruction/preview_cloud.ply")
+        let depthsDir = bundleURL.appendingPathComponent("raw_capture/depths", isDirectory: true)
         let keyframes = loadKeyframes(bundleURL: bundleURL)
         let trajectory = keyframes.map(\.cameraTransform)
 
-        // Primary Full-3D Volumetric TSDF Path when ANE DepthAnythingV2SmallF16 + keyframes are available
-        if depthEstimator.isModelAvailable, !keyframes.isEmpty, FileManager.default.fileExists(atPath: previewPLY.path) {
+        if depthEstimator.isModelAvailable, !keyframes.isEmpty {
             do {
-                let rawCloud = try meshIO.readPLY(from: previewPLY)
                 let voxelSize: Float
-                let sampleStride: Int
-                let maxFramesToFuse: Int
+                let maxFrames: Int
+                let targetTris: Int
+                let atlasSize: Int
                 switch quality {
                 case .preview:
-                    voxelSize = 0.045; sampleStride = 16; maxFramesToFuse = 14
+                    voxelSize = 0.030; maxFrames = 18; targetTris = 12_000; atlasSize = 2048
                 case .standard:
-                    voxelSize = 0.032; sampleStride = 12; maxFramesToFuse = 24
+                    voxelSize = 0.020; maxFrames = 36; targetTris = 25_000; atlasSize = 4096
                 case .high:
-                    voxelSize = 0.022; sampleStride = 8; maxFramesToFuse = 36
+                    voxelSize = 0.015; maxFrames = 56; targetTris = 45_000; atlasSize = 4096
                 }
 
-                let tsdf = SpatialTSDFVolume(voxelSize: voxelSize)
-                let strideStep = max(1, keyframes.count / maxFramesToFuse)
+                let strideStep = max(1, keyframes.count / maxFrames)
                 let selectedIndices = Array(stride(from: 0, to: keyframes.count, by: strideStep))
                 let selectedKeyframes = selectedIndices.map { keyframes[$0] }
 
+                // Load v2 scale_priors.bin (or synthesize from v1 preview_cloud.ply for backward compatibility)
+                var priors = loadScalePriors(bundleURL: bundleURL)
+                if priors.anchors.isEmpty, FileManager.default.fileExists(atPath: previewPLY.path),
+                   let rawCloud = try? meshIO.readPLY(from: previewPLY) {
+                    let fallbackAnchors = rawCloud.vertices.enumerated().map { idx, v in
+                        ScalePriorAnchor(
+                            id: UInt64(idx), position: v,
+                            color: idx < rawCloud.vertexColors.count ? rawCloud.vertexColors[idx] : [150, 154, 150],
+                            observations: 5, stdDevMeters: 0.03, maxBaselineMeters: 0.15, weight: 0.6
+                        )
+                    }
+                    priors = ScalePriorBundle(schemaVersion: 1, anchors: fallbackAnchors)
+                }
+
                 continuation.yield(ReconstructionProgress(
-                    fractionCompleted: 0.06,
+                    fractionCompleted: 0.05,
                     stage: .preparing,
-                    message: "初始化 3D 投影体素空间（共 \(selectedIndices.count) 个机位）...",
+                    message: "Stage 1：加载/推理方向校正深度（共 \(selectedKeyframes.count) 个机位，保持屏幕常亮）...",
                     cameraTrajectory: trajectory,
                     activeCameraIndex: 0
                 ))
 
-                var fusedFrames = 0
-                for (stepIdx, kfIdx) in selectedIndices.enumerated() {
-                    if isCancelled || Task.isCancelled {
-                        continuation.finish()
+                // Stage 1: Orientation-corrected disparity inference (reusing live cache when present)
+                var scaleInputs: [ScaleLockFrameInput] = []
+                var decodedViews: [(luma: [Float], rgba: [UInt8])] = []
+                scaleInputs.reserveCapacity(selectedKeyframes.count)
+                decodedViews.reserveCapacity(selectedKeyframes.count)
+
+                for (stepIdx, kf) in selectedKeyframes.enumerated() {
+                    if isCancelled || Task.isCancelled { continuation.finish(); return }
+                    let stepStart = Date()
+                    let imgURL = inputFramesDirectory.appendingPathComponent(kf.imageFilename)
+                    let cacheURL = kf.depthCacheFilename.map { depthsDir.appendingPathComponent($0) }
+                        ?? depthsDir.appendingPathComponent(String(format: "%04d_disp.f16", kf.index))
+                    let orientCode = kf.captureOrientationCode ?? 0
+
+                    if let disp = depthEstimator.estimateDisparity(imageURL: imgURL, orientationCode: orientCode, cacheURL: cacheURL),
+                       kf.cameraTransform.count == 16, kf.intrinsics.count == 9 {
+                        let c2w = make4x4(kf.cameraTransform)
+                        let intr = make3x3(kf.intrinsics)
+                        scaleInputs.append(ScaleLockFrameInput(frameIndex: kf.index, disparity: disp, camToWorld: c2w, intrinsics: intr))
+                        let (luma, rgba) = decodeScaledLumaAndRGBA(url: imgURL, width: disp.width, height: disp.height)
+                        decodedViews.append((luma, rgba))
+                    }
+
+                    let pace = await thermalPacer.paceAfterStep(durationSeconds: Date().timeIntervalSince(stepStart))
+                    if pace.shouldPauseCritical {
+                        await thermalPacer.saveCheckpoint(stage: "stage1_depth", completedStep: stepIdx, totalSteps: selectedKeyframes.count, in: outDir)
+                        continuation.finish(throwing: ReconstructionError.thermalShutdown)
                         return
                     }
-                    let kf = keyframes[kfIdx]
-                    let imgURL = inputFramesDirectory.appendingPathComponent(kf.imageFilename)
-
-                    // Frame 2+ locks disparity alignment onto BOTH ARKit sparse anchors and already-fused TSDF surface
-                    var anchors = rawCloud.vertices
-                    if fusedFrames >= 1 {
-                        anchors.append(contentsOf: tsdf.sampleSurfaceAnchors(minWeight: 1.5, maxCount: 600))
-                    }
-
-                    if let depthFrame = depthEstimator.predictMetricDepthFrame(
-                        imageURL: imgURL,
-                        keyframe: kf,
-                        anchorPoints: anchors
-                    ) {
-                        tsdf.integrateDepthMap(depthFrame, sampleStride: max(3, sampleStride / 2), frameWeight: 1.0)
-                        fusedFrames += 1
-                    }
-
-                    // Stream live colored high-confidence 3D space + active camera cone along the track
-                    let frac = 0.08 + 0.68 * (Double(stepIdx + 1) / Double(max(1, selectedIndices.count)))
-                    let preview = tsdf.extractColoredPreviewCloud(minConfidenceWeight: fusedFrames >= 3 ? 1.8 : 0.8, maxPoints: 5000)
+                    let frac = 0.06 + 0.24 * (Double(stepIdx + 1) / Double(max(1, selectedKeyframes.count)))
                     continuation.yield(ReconstructionProgress(
                         fractionCompleted: frac,
-                        stage: .denseReconstruction,
-                        iterationIndex: stepIdx + 1,
-                        totalIterations: selectedIndices.count,
-                        message: "投影融合机位 \(stepIdx + 1)/\(selectedIndices.count)（\(tsdf.allocatedVoxelCount) 体素）...",
-                        previewMesh: preview.vertices.isEmpty ? nil : preview,
+                        stage: .preparing,
+                        message: pace.isThrottling ? "智能温控稳态推理 \(stepIdx + 1)/\(selectedKeyframes.count)..." : "准备关键帧深度 \(stepIdx + 1)/\(selectedKeyframes.count)...",
                         cameraTrajectory: trajectory,
-                        activeCameraIndex: kfIdx
+                        activeCameraIndex: selectedIndices[stepIdx]
                     ))
                 }
 
-                if fusedFrames > 0 {
+                guard !scaleInputs.isEmpty else {
+                    throw ReconstructionError.insufficientFrames(minimumRequired: 3)
+                }
+
+                // Stage 1B: Global Nonlinear LM Scale Lock (zero TSDF self-bootstrap!)
+                let scaleSol = MetricScaleLockSolver.solveGlobal(frames: scaleInputs, priors: priors)
+                writeDiagnosticCSV(scaleSol.diagnosticCSV, to: bundleURL)
+                JianshanLog.reconstruction.info("ScaleLock tier=\(scaleSol.confidenceTier.rawValue, privacy: .public) rms=\(scaleSol.verificationRMSMeters)m LM=\(scaleSol.lmIterations)")
+
+                // Build PhotometricViews from Stage 1 locked metric depth
+                var photoViews: [PhotometricView] = []
+                photoViews.reserveCapacity(scaleInputs.count)
+                for k in scaleInputs.indices {
+                    let inp = scaleInputs[k]
+                    let (a, b) = scaleSol.params[k]
+                    var priorZ = [Float](repeating: 0, count: inp.disparity.values.count)
+                    for i in priorZ.indices {
+                        let d = Double(inp.disparity.values[i])
+                        guard d.isFinite && d > 1e-4 else { continue }
+                        let invZ = a * d + b
+                        if invZ > 0.13 && invZ < 4.5 {
+                            priorZ[i] = Float(1.0 / invZ)
+                        }
+                    }
+                    photoViews.append(PhotometricView(
+                        width: inp.disparity.width, height: inp.disparity.height,
+                        luma: decodedViews[k].luma, priorDepth: priorZ,
+                        camToWorld: inp.camToWorld, fx: inp.fx, fy: inp.fy, cx: inp.cx, cy: inp.cy
+                    ))
+                }
+
+                // Stage 2 + Stage 3: Narrow-Band Multi-View Photometric Refinement + Unified SpatialFusionCore TSDF
+                let fusion = TSDFFusionEngine(voxelSize: voxelSize, maxChunks: 24_000)
+                for k in photoViews.indices {
+                    if isCancelled || Task.isCancelled { continuation.finish(); return }
+                    let stepStart = Date()
+
+                    let nbIndices = [k - 2, k - 1, k + 1, k + 2].filter { $0 >= 0 && $0 < photoViews.count && $0 != k }
+                    let neighbors = nbIndices.map { photoViews[$0] }
+                    let refined = photoRefiner.refine(reference: photoViews[k], neighbors: neighbors, preferGPU: true)
+
+                    let fusionInput = FusionDepthInput(
+                        width: refined.width, height: refined.height,
+                        depths: refined.refinedDepth, confidence: refined.confidence,
+                        rgbBytes: decodedViews[k].rgba,
+                        camToWorld: photoViews[k].camToWorld,
+                        fx: photoViews[k].fx, fy: photoViews[k].fy, cx: photoViews[k].cx, cy: photoViews[k].cy,
+                        isLiDAR: priors.hasLiDARDepth
+                    )
+                    let activeChunks = await fusion.integrate(fusionInput, sampleStride: 2, frameBaseWeight: 1.0, preferGPU: true)
+                    let pace = await thermalPacer.paceAfterStep(durationSeconds: Date().timeIntervalSince(stepStart))
+                    if pace.shouldPauseCritical {
+                        await thermalPacer.saveCheckpoint(stage: "stage3_fusion", completedStep: k, totalSteps: photoViews.count, in: outDir)
+                        continuation.finish(throwing: ReconstructionError.thermalShutdown)
+                        return
+                    }
+
+                    let preview = await fusion.extractColoredPreviewCloud(minConfidenceWeight: k >= 3 ? 1.5 : 0.7, maxPoints: 5000)
+                    let frac = 0.32 + 0.46 * (Double(k + 1) / Double(max(1, photoViews.count)))
                     continuation.yield(ReconstructionProgress(
-                        fractionCompleted: 0.80,
-                        stage: .smoothingIterations,
-                        message: "提取 3D 网格并执行 Taubin 保体积平滑去噪...",
+                        fractionCompleted: frac,
+                        stage: .denseReconstruction,
+                        iterationIndex: k + 1,
+                        totalIterations: photoViews.count,
+                        message: "光度精修与体素融合 \(k + 1)/\(photoViews.count)（\(activeChunks) 活跃块）...",
+                        previewMesh: preview.vertices.isEmpty ? nil : preview,
+                        cameraTrajectory: trajectory,
+                        activeCameraIndex: selectedIndices[k]
+                    ))
+                }
+
+                // Stage 3B: Full Surface Nets extraction + Crease-Preserving Taubin + Boundary-Constrained QEM
+                continuation.yield(ReconstructionProgress(
+                    fractionCompleted: 0.80,
+                    stage: .smoothingIterations,
+                    message: "提取流形网格并执行保锐边 Taubin + QEM 简化...",
+                    cameraTrajectory: trajectory,
+                    activeCameraIndex: selectedIndices.last
+                ))
+                let minW: Float = photoViews.count >= 5 ? max(1.8, Float(photoViews.count) * 0.12) : 0.8
+                var mesh3D = await fusion.extractFullTerrainMesh(minConfidenceWeight: minW)
+                if mesh3D.triangles.isEmpty {
+                    mesh3D = await fusion.extractFullTerrainMesh(minConfidenceWeight: 0.6)
+                }
+                // Release GPU voxel pool immediately before 4096^2 texture baking to keep peak RAM < 260 MB
+                await fusion.reset()
+
+                if !mesh3D.triangles.isEmpty {
+                    mesh3D = MeshPostProcessor.cleanAndSmooth(mesh3D, smoothingIterations: 5, targetTriangles: targetTris)
+
+                    // Stage 4: Decoupled Uniform-Density Chart Texture Baking (4096^2 + Z-Buffer + Linear Harmonization)
+                    continuation.yield(ReconstructionProgress(
+                        fractionCompleted: 0.89,
+                        stage: .texturing,
+                        message: "解耦式高清照片纹理烘焙（\(atlasSize)×\(atlasSize) · 线性光均衡）...",
+                        previewMesh: mesh3D,
                         cameraTrajectory: trajectory,
                         activeCameraIndex: selectedIndices.last
                     ))
 
-                    let minWeight: Float = fusedFrames >= 5 ? max(2.2, Float(fusedFrames) * 0.18) : 1.0
-                    var mesh3D = tsdf.extractSurfaceNetsMesh(minConfidenceWeight: minWeight)
-                    if mesh3D.triangles.isEmpty {
-                        mesh3D = tsdf.extractSurfaceNetsMesh(minConfidenceWeight: 1.0)
-                    }
-                    if !mesh3D.triangles.isEmpty {
-                        mesh3D = MeshPostProcessor.cleanAndSmooth(mesh3D, smoothingIterations: 6)
-                    }
+                    let texOut = outDir.appendingPathComponent("model_texture.png")
+                    let uvOut = outDir.appendingPathComponent("model_uv.bin")
+                    let baked = DecoupledTextureBaker.bake(
+                        mesh: mesh3D,
+                        keyframes: selectedKeyframes,
+                        framesDirectory: inputFramesDirectory,
+                        outputTextureURL: texOut,
+                        outputUVURL: uvOut,
+                        atlasSize: atlasSize
+                    )
 
-                    if !mesh3D.triangles.isEmpty {
-                        continuation.yield(ReconstructionProgress(
-                            fractionCompleted: 0.90,
-                            stage: .texturing,
-                            message: "多视角高清照片 UV 纹理烘焙（2048×2048）...",
-                            previewMesh: mesh3D,
-                            cameraTrajectory: trajectory,
-                            activeCameraIndex: selectedIndices.last
-                        ))
+                    let plyOut = outDir.appendingPathComponent("model_raw.ply")
+                    let objOut = outDir.appendingPathComponent("model_raw.obj")
+                    try meshIO.writePLY(mesh3D, to: plyOut)
+                    try meshIO.writeOBJ(mesh3D, to: objOut, perTriangleUVs: baked?.perTriangleUVs, textureFilename: baked != nil ? "model_texture.png" : nil)
+                    await thermalPacer.clearCheckpoint(in: outDir)
 
-                        let texOut = outDir.appendingPathComponent("model_texture.png")
-                        let uvOut = outDir.appendingPathComponent("model_uv.bin")
-                        _ = MultiViewTextureBaker.bake(
-                            mesh: mesh3D,
-                            keyframes: selectedKeyframes,
-                            framesDirectory: inputFramesDirectory,
-                            outputTextureURL: texOut,
-                            outputUVURL: uvOut,
-                            atlasSize: 2048
-                        )
-
-                        let plyOut = outDir.appendingPathComponent("model_raw.ply")
-                        let objOut = outDir.appendingPathComponent("model_raw.obj")
-                        try meshIO.writePLY(mesh3D, to: plyOut)
-                        try meshIO.writeOBJ(mesh3D, to: objOut)
-
-                        continuation.yield(ReconstructionProgress(
-                            fractionCompleted: 1.0,
-                            stage: .completed,
-                            estimatedRemainingSeconds: 0,
-                            message: "三维空间重建完成（\(mesh3D.triangles.count) 三角面 · 高清照片贴图）",
-                            outputModelURL: plyOut,
-                            previewMesh: mesh3D,
-                            cameraTrajectory: nil,
-                            activeCameraIndex: nil
-                        ))
-                        continuation.finish()
-                        return
-                    }
+                    continuation.yield(ReconstructionProgress(
+                        fractionCompleted: 1.0,
+                        stage: .completed,
+                        estimatedRemainingSeconds: 0,
+                        message: "三维空间重建完成（\(mesh3D.triangles.count) 面 · \(scaleSol.confidenceTier.displayBadge)）",
+                        outputModelURL: plyOut,
+                        previewMesh: mesh3D,
+                        cameraTrajectory: nil,
+                        activeCameraIndex: nil
+                    ))
+                    continuation.finish()
+                    return
                 }
             } catch {
-                // Fall through to sparse heightfield fallback if TSDF fails unexpectedly
+                JianshanLog.reconstruction.error("v2.0 pipeline fallback triggered: \(error.localizedDescription, privacy: .public)")
             }
         }
 
-        // Fallback path when ANE depth model is absent (e.g., Simulator or offline unit test)
+        // Fallback path when ANE depth model is absent (Simulator or offline unit test)
         guard FileManager.default.fileExists(atPath: previewPLY.path) else {
             continuation.finish(throwing: ReconstructionError.deviceNotSupported)
             return
         }
-
         do {
             let rawCloud = try meshIO.readPLY(from: previewPLY)
             let meanGravity = computeMeanGravity(from: keyframes)
@@ -273,7 +336,6 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
             let plyOut = outDir.appendingPathComponent("model_raw.ply")
             let objOut = outDir.appendingPathComponent("model_raw.obj")
             try sparseMesher.writeMesh(finalMesh, plyURL: plyOut, objURL: objOut)
-
             continuation.yield(ReconstructionProgress(
                 fractionCompleted: 1.0,
                 stage: .completed,
@@ -299,6 +361,46 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
         }
     }
 
+    private func loadScalePriors(bundleURL: URL) -> ScalePriorBundle {
+        let url = bundleURL.appendingPathComponent("raw_capture/scale_priors.bin")
+        guard let data = try? Data(contentsOf: url) else { return ScalePriorBundle(schemaVersion: 1) }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode(ScalePriorBundle.self, from: data)) ?? ScalePriorBundle(schemaVersion: 1)
+    }
+
+    private func writeDiagnosticCSV(_ csv: String, to bundleURL: URL) {
+        let diagDir = bundleURL.appendingPathComponent("reconstruction/diagnostics", isDirectory: true)
+        try? FileManager.default.createDirectory(at: diagDir, withIntermediateDirectories: true)
+        try? csv.write(to: diagDir.appendingPathComponent("scale_lock_diagnostics.csv"), atomically: true, encoding: .utf8)
+    }
+
+    private func decodeScaledLumaAndRGBA(url: URL, width: Int, height: Int) -> ([Float], [UInt8]) {
+        let count = width * height
+        var rgba = [UInt8](repeating: 150, count: count * 4)
+        var luma = [Float](repeating: 0.5, count: count)
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+            return (luma, rgba)
+        }
+        let cs = CGColorSpaceCreateDeviceRGB()
+        if let ctx = CGContext(
+            data: &rgba, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) {
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            for i in 0..<count {
+                let off = i * 4
+                let r = Float(rgba[off]) / 255.0
+                let g = Float(rgba[off + 1]) / 255.0
+                let b = Float(rgba[off + 2]) / 255.0
+                luma[i] = 0.299 * r + 0.587 * g + 0.114 * b
+            }
+        }
+        return (luma, rgba)
+    }
+
     private func computeMeanGravity(from keyframes: [KeyframeMeta]) -> SIMD3<Float> {
         var sum = SIMD3<Float>(0, 0, 0)
         var count = 0
@@ -307,6 +409,23 @@ public actor ObjectCaptureReconstructor: TerrainReconstructor {
             count += 1
         }
         return count > 0 ? sum / Float(count) : SIMD3<Float>(0, -1, 0)
+    }
+
+    private func make4x4(_ a: [Float]) -> simd_float4x4 {
+        simd_float4x4(
+            SIMD4<Float>(a[0], a[1], a[2], a[3]),
+            SIMD4<Float>(a[4], a[5], a[6], a[7]),
+            SIMD4<Float>(a[8], a[9], a[10], a[11]),
+            SIMD4<Float>(a[12], a[13], a[14], a[15])
+        )
+    }
+
+    private func make3x3(_ a: [Float]) -> simd_float3x3 {
+        simd_float3x3(
+            SIMD3<Float>(a[0], a[1], a[2]),
+            SIMD3<Float>(a[3], a[4], a[5]),
+            SIMD3<Float>(a[6], a[7], a[8])
+        )
     }
 }
 
@@ -393,11 +512,14 @@ public actor CloudCOLMAPReconstructor: TerrainReconstructor {
                     body.append("\r\n".data(using: .utf8)!)
                 }
             }
-            let posesURL = inputFramesDirectory.deletingLastPathComponent().appendingPathComponent("poses.jsonl")
-            if let posesData = try? Data(contentsOf: posesURL) {
-                body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"poses\"; filename=\"poses.jsonl\"\r\nContent-Type: application/x-ndjson\r\n\r\n".data(using: .utf8)!)
-                body.append(posesData)
-                body.append("\r\n".data(using: .utf8)!)
+            let rawDir = inputFramesDirectory.deletingLastPathComponent()
+            for extra in ["poses.jsonl", "scale_priors.bin"] {
+                let extraURL = rawDir.appendingPathComponent(extra)
+                if let extraData = try? Data(contentsOf: extraURL) {
+                    body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(extra)\"; filename=\"\(extra)\"\r\nContent-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
+                    body.append(extraData)
+                    body.append("\r\n".data(using: .utf8)!)
+                }
             }
             body.append("--\(boundary)--\r\n".data(using: .utf8)!)
 

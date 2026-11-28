@@ -27,6 +27,15 @@ public struct ModelStudioView: View {
             }
             .ignoresSafeArea()
 
+            // Screen-center precision crosshair when measuring (Review Item H: zero finger occlusion)
+            if viewModel.interactionMode == .measureDistance && !viewModel.isReconstructing {
+                Image(systemName: "plus.circle")
+                    .font(.system(size: 28, weight: .light))
+                    .foregroundStyle(.white.opacity(0.9))
+                    .shadow(color: .black.opacity(0.6), radius: 3)
+                    .allowsHitTesting(false)
+            }
+
             VStack(spacing: 12) {
                 topBar
                 if viewModel.interactionMode != .probe {
@@ -38,6 +47,19 @@ public struct ModelStudioView: View {
                     toastPill(error, isError: true)
                 } else if let status = viewModel.statusMessage {
                     toastPill(status, isError: false)
+                }
+
+                if viewModel.interactionMode == .measureDistance && !viewModel.isReconstructing {
+                    Button {
+                        viewModel.captureCrosshairPoint()
+                    } label: {
+                        Label(viewModel.measureStartPoint == nil ? "瞄准并定起点" : "瞄准并定终点", systemImage: "scope")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 10)
+                            .background(Color.teal, in: Capsule())
+                            .foregroundStyle(.black)
+                    }
                 }
 
                 if let dist = viewModel.measuredDistanceMeters {

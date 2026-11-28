@@ -6,6 +6,7 @@ import CoreGraphics
 import simd
 import JianshanDomain
 import ProjectStorage
+import SpatialFusionCore
 
 public enum TerrainRenderMode: String, CaseIterable, Identifiable, Sendable {
     case realColor = "真实空间"
@@ -36,10 +37,8 @@ public final class TerrainSceneController {
     private var activeTransform: Transform7P?
     private let meshIO = TerrainMeshIO()
 
-    private var yaw: Float = 0.0
-    private var pitch: Float = 0.38
-    private var zoomScale: Float = 1.0
-    private var panOffset: SIMD3<Float> = .zero
+    private let orbitCamera = OrbitCameraController()
+    private var meshBVH: MeshBVH?
     private var meshCenterOffset: SIMD3<Float> = .zero
     private var hasInitializedCameraFit = false
 
@@ -139,10 +138,15 @@ public final class TerrainSceneController {
 
         guard let entity else { return }
         let bounds = entity.visualBounds(relativeTo: entity)
+        if !mesh.triangles.isEmpty {
+            self.meshBVH = MeshBVH(mesh: mesh)
+        } else {
+            self.meshBVH = nil
+        }
         if !hasInitializedCameraFit || resetCameraFit {
             self.meshCenterOffset = bounds.center
-            let extent = max(bounds.extents.x, max(bounds.extents.y, max(bounds.extents.z, 0.25)))
-            self.zoomScale = simd_clamp(1.35 / extent, 0.25, 4.0)
+            let radius = max(0.20, simd_length(bounds.extents) * 0.5)
+            orbitCamera.fit(center: .zero, radius: radius)
             self.hasInitializedCameraFit = true
         }
         entity.position = -meshCenterOffset
@@ -381,57 +385,38 @@ public final class TerrainSceneController {
         applyActiveMaterial()
     }
 
+    public func beginOrbit() {
+        let aspect = Float((arView?.bounds.width ?? 390) / max(1, arView?.bounds.height ?? 844))
+        // Snap orbit pivot depth onto the 3D surface at screen center (in shifted local coordinates)
+        if let bvh = meshBVH {
+            let ray = orbitCamera.rayForNormalizedScreen(nx: 0, ny: 0, aspect: aspect)
+            if let hit = bvh.raycast(origin: ray.origin + meshCenterOffset, direction: ray.direction) {
+                orbitCamera.focus(on: hit.position - meshCenterOffset)
+            }
+        }
+    }
+
     public func orbit(deltaX: Float, deltaY: Float) {
-        yaw += deltaX * 0.0075
-        pitch = simd_clamp(pitch + deltaY * 0.0075, -1.35, 1.35)
+        orbitCamera.orbit(deltaX: deltaX, deltaY: deltaY)
         applyCameraTransform()
     }
 
-    /// Zooms around the user's two-finger screen focal point (`focalX`, `focalY` in [-1, +1])
-    /// and softly pulls `panOffset` back inside safe bounds when zooming out so the model never flies off screen.
+    /// Zooms around the user's two-finger screen focal point (`focalX`, `focalY` in [-1, +1]).
     public func zoom(scaleFactor: Float, focalX: Float = 0, focalY: Float = 0) {
-        let clampedFactor = simd_clamp(scaleFactor, 0.75, 1.35)
-        let oldZoom = zoomScale
-        let newZoom = simd_clamp(oldZoom * clampedFactor, 0.35, 6.0)
-        let ratio = newZoom / max(oldZoom, 0.01)
-
-        // Shift panOffset so the point under the user's fingers stays anchored
-        let anchorX = focalX * 0.75
-        let anchorY = focalY * 0.75
-        panOffset.x = anchorX + (panOffset.x - anchorX) * ratio
-        panOffset.y = anchorY + (panOffset.y - anchorY) * ratio
-
-        zoomScale = newZoom
-        clampPanOffset()
+        let aspect = Float((arView?.bounds.width ?? 390) / max(1, arView?.bounds.height ?? 844))
+        orbitCamera.zoom(scaleFactor: scaleFactor, focalNX: focalX, focalNY: focalY, aspect: aspect)
         applyCameraTransform()
     }
 
     public func pan(deltaX: Float, deltaY: Float) {
-        let sensitivity: Float = 0.0024
-        panOffset.x += deltaX * sensitivity
-        panOffset.y -= deltaY * sensitivity
-        clampPanOffset()
+        let viewH = Float(arView?.bounds.height ?? 844)
+        orbitCamera.pan(deltaX: deltaX, deltaY: deltaY, viewportHeight: viewH)
         applyCameraTransform()
     }
 
     public func resetCamera() {
-        yaw = 0
-        pitch = 0.38
-        panOffset = .zero
-        if let entity = terrainEntity {
-            let bounds = entity.visualBounds(relativeTo: entity)
-            let extent = max(bounds.extents.x, max(bounds.extents.y, max(bounds.extents.z, 0.25)))
-            zoomScale = simd_clamp(1.35 / extent, 0.35, 4.0)
-        } else {
-            zoomScale = 1.0
-        }
+        orbitCamera.reset()
         applyCameraTransform()
-    }
-
-    private func clampPanOffset() {
-        let limit = 0.65 * max(1.0, zoomScale)
-        panOffset.x = simd_clamp(panOffset.x, -limit, limit)
-        panOffset.y = simd_clamp(panOffset.y, -limit, limit)
     }
 
     public func renderControlPointPins(_ points: [ControlPoint]) {
@@ -451,14 +436,30 @@ public final class TerrainSceneController {
         }
     }
 
-    public func probeElevation(at screenPoint: CGPoint) -> ElevationProbeReading? {
-        guard let arView, let target = terrainEntity else { return nil }
-        let hits = arView.hitTest(screenPoint)
-        // Strictly select hits belonging to the 3D surface mesh (ignore pins/frustums)
-        guard let surfaceHit = hits.first(where: { $0.entity === target || $0.entity.parent === target }) ?? hits.first else {
-            return nil
+    public func probeElevation(at screenPoint: CGPoint, snapToVertex: Bool = false) -> ElevationProbeReading? {
+        guard let arView else { return nil }
+        var localPoint: SIMD3<Float>?
+
+        // Primary exact raycast via `MeshBVH` in unscaled local metric space (Review Item H)
+        if let bvh = meshBVH, arView.bounds.width > 1, arView.bounds.height > 1 {
+            let nx = Float((screenPoint.x / arView.bounds.width) * 2.0 - 1.0)
+            let ny = Float(1.0 - (screenPoint.y / arView.bounds.height) * 2.0)
+            let aspect = Float(arView.bounds.width / arView.bounds.height)
+            let ray = orbitCamera.rayForNormalizedScreen(nx: nx, ny: ny, aspect: aspect)
+            if let hit = bvh.raycast(origin: ray.origin + meshCenterOffset, direction: ray.direction) {
+                localPoint = snapToVertex ? bvh.snapToNearestVertex(hit: hit, snapRadiusMeters: 0.015) : hit.position
+            }
         }
-        let local = target.convert(position: surfaceHit.position, from: nil)
+
+        // Fallback to RealityKit hitTest if BVH unavailable (e.g. USDZ external model)
+        if localPoint == nil, let target = terrainEntity {
+            let hits = arView.hitTest(screenPoint)
+            if let surfaceHit = hits.first(where: { $0.entity === target || $0.entity.parent === target }) ?? hits.first {
+                localPoint = target.convert(position: surfaceHit.position, from: nil)
+            }
+        }
+
+        guard let local = localPoint else { return nil }
         let localVec = [Double(local.x), Double(local.y), Double(local.z)]
 
         if let transform = activeTransform {
@@ -481,18 +482,22 @@ public final class TerrainSceneController {
         }
     }
 
+    public func probeScreenCenter(snapToVertex: Bool = true) -> ElevationProbeReading? {
+        guard let arView else { return nil }
+        let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
+        return probeElevation(at: center, snapToVertex: snapToVertex)
+    }
+
     public func focusOnLocalPoint(_ point: [Double]) {
         guard point.count == 3 else { return }
-        panOffset = -(SIMD3<Float>(Float(point[0]), Float(point[1]), Float(point[2])) - meshCenterOffset) * 0.45
+        let p = SIMD3<Float>(Float(point[0]), Float(point[1]), Float(point[2])) - meshCenterOffset
+        orbitCamera.focus(on: p)
         applyCameraTransform()
     }
 
     private func applyCameraTransform() {
-        let rotY = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
-        let rotX = simd_quatf(angle: pitch, axis: SIMD3<Float>(1, 0, 0))
-        terrainRoot.orientation = rotX * rotY
-        terrainRoot.scale = SIMD3<Float>(repeating: zoomScale)
-        terrainRoot.position = panOffset + SIMD3<Float>(0, -0.15, -1.8)
+        // Pure rigid camera inverse transform (scale = 1.0 always -> zero measurement scale pollution)
+        terrainRoot.transform = Transform(matrix: orbitCamera.inverseSceneTransformMatrix)
     }
 
     private func buildHypsometricMaterial() {

@@ -11,12 +11,13 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../JianshanDomain"),
-        .package(path: "../ProjectStorage")
+        .package(path: "../ProjectStorage"),
+        .package(path: "../SpatialFusionCore")
     ],
     targets: [
         .target(
             name: "RenderingEngine",
-            dependencies: ["JianshanDomain", "ProjectStorage"],
+            dependencies: ["JianshanDomain", "ProjectStorage", "SpatialFusionCore"],
             path: "Sources/RenderingEngine"
         )
     ]
