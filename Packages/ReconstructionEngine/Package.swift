@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "ReconstructionEngine",
     platforms: [
-        .iOS(.v17)
+        .iOS(.v18)
     ],
     products: [
         .library(name: "ReconstructionEngine", targets: ["ReconstructionEngine"])
@@ -13,7 +13,9 @@ let package = Package(
         .package(path: "../JianshanDomain"),
         .package(path: "../ProjectStorage"),
         .package(path: "../SpatialFusionCore"),
-        .package(path: "../DepthKit")
+        .package(path: "../DepthKit"),
+        .package(path: "../GeometryCore"),
+        .package(path: "../GaussianEngine")
     ],
     targets: [
         .target(
@@ -22,7 +24,9 @@ let package = Package(
                 "JianshanDomain",
                 "ProjectStorage",
                 "SpatialFusionCore",
-                "DepthKit"
+                "DepthKit",
+                "GeometryCore",
+                "GaussianEngine"
             ],
             path: "Sources/ReconstructionEngine",
             cSettings: [

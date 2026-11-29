@@ -24,6 +24,7 @@ public final class ModelStudioViewModel {
     public var reconstructionProgress: ReconstructionProgress?
     public var isReconstructing = false
     public var hasReconstructedMesh = false
+    public var hasGaussianSplat = false
 
     public var calibration = CalibrationRecord()
     public var latestProbe: ElevationProbeReading?
@@ -42,6 +43,7 @@ public final class ModelStudioViewModel {
     public var errorMessage: String?
 
     public let sceneController = TerrainSceneController()
+    public let gaussianController = GaussianViewportController()
 
     private let container: DIContainer
     private let umeyama = UmeyamaSolver()
@@ -94,26 +96,21 @@ public final class ModelStudioViewModel {
 
     private func loadBestAvailableModel() async {
         let bundle = await container.projectStore.projectBundleURL(for: project)
-        let reconstructedCandidates = [
-            project.calibratedModelRelativePath,
-            project.rawModelRelativePath
-        ].compactMap { $0 }
-
-        for rel in reconstructedCandidates {
+        for rel in [project.splatModelRelativePath, "outputs/scene.spz", "outputs/scene.ply"].compactMap({ $0 }) {
             let url = bundle.appendingPathComponent(rel)
             if FileManager.default.fileExists(atPath: url.path) {
-                sceneController.loadModel(at: url)
-                hasReconstructedMesh = sceneController.hasLoadedModel
-                return
+                gaussianController.loadSplat(at: url); hasGaussianSplat = true; break
             }
         }
-
-        // Only sparse preview cloud exists -> show cloud preview and allow 1-tap reconstruction
+        for rel in [project.calibratedModelRelativePath, project.rawModelRelativePath, "outputs/raw_mesh.obj"].compactMap({ $0 }) {
+            let url = bundle.appendingPathComponent(rel)
+            if FileManager.default.fileExists(atPath: url.path) {
+                sceneController.loadModel(at: url); hasReconstructedMesh = sceneController.hasLoadedModel; return
+            }
+        }
         if let previewRel = project.previewCloudRelativePath {
             let url = bundle.appendingPathComponent(previewRel)
-            if FileManager.default.fileExists(atPath: url.path) {
-                sceneController.loadModel(at: url)
-            }
+            if FileManager.default.fileExists(atPath: url.path) { sceneController.loadModel(at: url) }
         }
         hasReconstructedMesh = false
     }
@@ -268,11 +265,20 @@ public final class ModelStudioViewModel {
                     self.reconstructionProgress = progress
                     if let outputURL = progress.outputModelURL {
                         var updated = self.project
-                        updated.rawModelRelativePath = "reconstruction/\(outputURL.lastPathComponent)"
+                        let ext = outputURL.pathExtension.lowercased()
+                        if ext == "spz" || ext == "splat" {
+                            updated.assetKind = .dualSplatAndMesh
+                            updated.splatModelRelativePath = "outputs/\(outputURL.lastPathComponent)"
+                            updated.rawModelRelativePath = "outputs/raw_mesh.obj"
+                            self.gaussianController.loadSplat(at: outputURL); self.hasGaussianSplat = true
+                        } else {
+                            updated.rawModelRelativePath = "reconstruction/\(outputURL.lastPathComponent)"
+                        }
                         updated.updatedAt = Date()
                         try? await self.container.projectStore.saveProject(updated)
                         self.project = updated
-                        self.sceneController.loadModel(at: outputURL)
+                        let bundle = await self.container.projectStore.projectBundleURL(for: updated)
+                        if let meshRel = updated.rawModelRelativePath { self.sceneController.loadModel(at: bundle.appendingPathComponent(meshRel)) }
                         self.sceneController.setRenderMode(self.renderMode)
                         self.sceneController.updateCameraTrajectory(nil, activeIndex: nil)
                         self.hasReconstructedMesh = true

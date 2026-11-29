@@ -29,23 +29,19 @@ public enum SlangCompiledKernel {
     }
 
     /// Loads a bundled kernel. Failure is an unrecoverable build defect, so it is a fatalError.
-    public static func required(_ name: String, bundle: Bundle = .module, atomicOutputs: Bool = false) -> MLXFast.MLXFastKernel {
+    public static func required(_ name: String, bundle: Bundle? = nil, atomicOutputs: Bool = false) -> MLXFast.MLXFastKernel {
         do { return try load(name: name, bundle: bundle, atomicOutputs: atomicOutputs) }
         catch { fatalError("Failed to load \(name) Slang kernel: \(error)") }
     }
 
     /// Builds a kernel from the Slang artifacts for `name`.
     /// - Parameter atomicOutputs: Declare outputs as `device atomic<float>*`. Needed by kernels
-    ///   that
-    ///   `InterlockedAdd` into the same cell with high parallelism (BA Schur etc.); with false,
-    ///   values drift
-    ///   under contention.
-    public static func load(name: String, bundle: Bundle = .module, atomicOutputs: Bool = false) throws -> MLXFast.MLXFastKernel {
-        let metalSource = try loadResource(name: name, extension: "metal", bundle: bundle)
-        let reflJSON = try loadResource(name: name, extension: "refl.json", bundle: bundle)
-
-        let reflection = try parseReflection(reflJSON)
-        let parsed = try parseMetal(metalSource)
+    ///   that `InterlockedAdd` into the same cell with high parallelism (BA Schur etc.); with false,
+    ///   values drift under contention.
+    public static func load(name: String, bundle: Bundle? = nil, atomicOutputs: Bool = false) throws -> MLXFast.MLXFastKernel {
+        let targetBundle = bundle ?? .module
+        let metalSource = try loadResource(name: name, extension: "metal", bundle: targetBundle)
+        let reflJSON = try loadResource(name: name, extension: "refl.json", bundle: targetBundle)
 
         // Use reflection to classify each buffer index as input (read-only) or output (readWrite).
         var accessByIndex: [Int: Bool] = [:]

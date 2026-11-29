@@ -22,10 +22,15 @@ public struct ModelStudioView: View {
 
     public var body: some View {
         ZStack {
-            TerrainCanvasView(controller: viewModel.sceneController) { point in
-                viewModel.handleCanvasTap(at: point)
+            if viewModel.renderMode == .realColor && viewModel.hasGaussianSplat && !viewModel.isReconstructing {
+                GaussianCanvasView(controller: viewModel.gaussianController)
+                    .ignoresSafeArea()
+            } else {
+                TerrainCanvasView(controller: viewModel.sceneController) { point in
+                    viewModel.handleCanvasTap(at: point)
+                }
+                .ignoresSafeArea()
             }
-            .ignoresSafeArea()
 
             // Screen-center precision crosshair when measuring (Review Item H: zero finger occlusion)
             if viewModel.interactionMode == .measureDistance && !viewModel.isReconstructing {

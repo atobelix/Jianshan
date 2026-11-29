@@ -159,13 +159,18 @@ extension BundleAdjustment {
             let ck = [SIMD3(pdata[o + 12], pdata[o + 14], pdata[o + 16]), SIMD3(pdata[o + 13], pdata[o + 15], pdata[o + 17])]
             let wq = w * q
             let wck = ck.map { w * $0 }
-            let obs = (0..<Int(layout.pointCounts[j])).map { Int(layout.sortedObs[Int(layout.pointStarts[j]) + $0]) }
-            // C_i column y as a 3-vector
             func cCols(_ i: Int) -> [SIMD3<Double>] {
                 let b = i * linStride
                 return (0..<6).map { y in
-                    let h = SIMD3((0..<3).map { x in lin[b + 12 + x] * lin[b + y] + lin[b + 15 + x] * lin[b + 6 + y] })
-                    return SIMD3((0..<3).map { x in sm[0 * 3 + x] * h[0] + sm[1 * 3 + x] * h[1] + sm[2 * 3 + x] * h[2] })
+                    let ly0 = lin[b + y]
+                    let ly1 = lin[b + 6 + y]
+                    let h0 = lin[b + 12] * ly0 + lin[b + 15] * ly1
+                    let h1 = lin[b + 13] * ly0 + lin[b + 16] * ly1
+                    let h2 = lin[b + 14] * ly0 + lin[b + 17] * ly1
+                    let c0 = sm[0] * h0 + sm[3] * h1 + sm[6] * h2
+                    let c1 = sm[1] * h0 + sm[4] * h1 + sm[7] * h2
+                    let c2 = sm[2] * h0 + sm[5] * h1 + sm[8] * h2
+                    return SIMD3<Double>(c0, c1, c2)
                 }
             }
             if estimateDistortion {

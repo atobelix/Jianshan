@@ -29,7 +29,7 @@ public final class DIContainer {
            url.scheme == "http" || url.scheme == "https" {
             return CloudCOLMAPReconstructor(endpointURL: url)
         }
-        return ObjectCaptureReconstructor()
+        return SpatialReconstructionPipeline()
     }
 
     public func makeGNSSSource() -> any GNSSDataSource {
