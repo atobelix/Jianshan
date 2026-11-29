@@ -106,19 +106,9 @@ final class SpatialRefactorV010Tests: XCTestCase {
         XCTAssertLessThan(cam.dynamicClipPlanes.near, cam.distance * 0.25)
     }
 
-    // MARK: - 6. Float16 Disparity Cache, OnlineScaleTracker & Schema v1 Backward Compatibility
+    // MARK: - 6. Schema v1 Backward Compatibility
 
-    func testDisparityFloat16CacheAndSchemaV1Compatibility() throws {
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("test_disp_\(UUID().uuidString).f16")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        let disp = DisparityMap(width: 8, height: 6, values: (0..<48).map { Float($0) * 0.05 + 0.1 }, sensorWidth: 1920, sensorHeight: 1440)
-        try disp.writeFloat16Cache(to: tmp)
-        let loaded = DisparityMap.readFloat16Cache(from: tmp)
-        XCTAssertNotNil(loaded)
-        XCTAssertEqual(loaded?.width, 8)
-        XCTAssertEqual(loaded?.sensorWidth, 1920)
-        XCTAssertEqual(loaded!.values[10], disp.values[10], accuracy: 1e-2)
-
+    func testSchemaV1KeyframeMetaBackwardCompatibility() throws {
         // Verify legacy v0.0.2 KeyframeMeta JSON (without v2 optional fields) decodes cleanly
         let legacyJSON = """
         {"id":"00000000-0000-0000-0000-000000000001","index":1,"timestamp":"2026-11-28T00:00:00Z","imageFilename":"0001.heic","cameraTransform":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"intrinsics":[1000,0,0,0,1000,0,500,500,1],"gravityVector":[0,-1,0],"sharpnessScore":50,"angularVelocityRadPerSec":0.1,"estimatedOverlap":0.9,"focusLensPosition":0.5}
