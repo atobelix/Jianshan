@@ -3,6 +3,7 @@ import Metal
 import simd
 import JianshanDomain
 import ProjectStorage
+import SpatialFusionCore
 import GeometryCore
 import GaussianEngine
 #if canImport(UIKit)
@@ -114,10 +115,10 @@ public actor SpatialReconstructionPipeline: TerrainReconstructor {
         let allFrames = try loadAllKeyframes(from: inputFramesDirectory)
 
         // Pre-Apple7 GPUs (A12/A13, e.g. iPhone XS Max) do not support MLX / Slang SIMD-group kernels.
-        // Fall back cleanly to pure-CPU SparseTerrainMeshReconstructor using the captured RGB point cloud.
+        // Fall back cleanly to true 3D volumetric SpatialFusionCore TSDF + Surface Nets (not 2.5D terrain).
         let supportsApple7GPU = MTLCreateSystemDefaultDevice()?.supportsFamily(.apple7) ?? false
         if !supportsApple7GPU {
-            try runLegacyCPUFallback(
+            try await runVolumetricTSDFFallback(
                 projectBundleDir: projectBundleDir,
                 frames: allFrames,
                 outputModelURL: outputModelURL,
@@ -258,41 +259,102 @@ public actor SpatialReconstructionPipeline: TerrainReconstructor {
         ))
     }
 
-    private func runLegacyCPUFallback(
+    private func runVolumetricTSDFFallback(
         projectBundleDir: URL,
         frames: [KeyframeMeta],
         outputModelURL: URL,
         quality: ReconstructionQuality,
         continuation: AsyncThrowingStream<ReconstructionProgress, Error>.Continuation
-    ) throws {
+    ) async throws {
         continuation.yield(ReconstructionProgress(
             fractionCompleted: 0.15,
             stage: .preparing,
-            message: "当前设备 GPU 不支持 3DGS SIMD 核，正在切换至高精度 CPU 地形网格重建..."
+            message: "当前设备 GPU 不支持 3DGS SIMD 核，正在启用 3D 体素 TSDF 立体网格重建..."
         ))
         let cloudURL = projectBundleDir.appendingPathComponent("preview_cloud.ply")
         let meshIO = TerrainMeshIO()
         let cloud = try meshIO.readPLY(from: cloudURL)
-        var sumG = SIMD3<Float>(0, 0, 0)
-        var gCount = 0
-        for kf in frames where kf.gravityVector.count == 3 {
-            sumG += SIMD3<Float>(kf.gravityVector[0], kf.gravityVector[1], kf.gravityVector[2])
-            gCount += 1
+        guard cloud.vertices.count >= 12 else {
+            throw ReconstructionError.insufficientFrames(minimumRequired: 12)
         }
-        let meanG = gCount > 0 ? (sumG / Float(gCount)) : SIMD3<Float>(0, -1, 0)
-        let reconstructor = SparseTerrainMeshReconstructor()
-        let rawMesh = try reconstructor.buildTerrainMesh(
-            from: cloud.vertices,
-            colors: cloud.vertexColors,
-            meanGravity: meanG,
-            quality: quality
-        )
-        let cleaned = MeshPostProcessor.cleanAndSmooth(rawMesh, smoothingIterations: 2, minComponentTriangles: 12)
+
+        let voxelSize: Float = quality == .high ? 0.015 : (quality == .standard ? 0.022 : 0.035)
+        let tsdf = TSDFFusionEngine(voxelSize: voxelSize, maxChunks: 4096)
+        let camPositions: [SIMD3<Float>] = frames.compactMap { kf in
+            guard kf.cameraTransform.count == 16 else { return nil }
+            return SIMD3<Float>(kf.cameraTransform[12], kf.cameraTransform[13], kf.cameraTransform[14])
+        }
+        let sampledCams = camPositions.isEmpty ? [SIMD3<Float>(0, 0, 0)] : Array(camPositions.prefix(8))
+
+        // Build synthetic depth-less 3D point splat integration across camera viewpoints for true 3D Surface Nets
+        let hasColors = cloud.vertexColors.count == cloud.vertices.count
+        var pts3D: [SIMD3<Float>] = []
+        pts3D.reserveCapacity(cloud.vertices.count)
+        for v in cloud.vertices {
+            pts3D.append(SIMD3<Float>(Float(v[0]), Float(v[1]), Float(v[2])))
+        }
+
+        for (idx, cam) in sampledCams.enumerated() {
+            let w = 64, h = 64
+            let fx: Float = 56, fy: Float = 56, cx: Float = 32, cy: Float = 32
+            var depths = [Float](repeating: 0, count: w * h)
+            var conf = [Float](repeating: 0, count: w * h)
+            var rgba = [UInt8](repeating: 0, count: w * h * 4)
+
+            // Look from cam toward centroid of points
+            var centroid = SIMD3<Float>(0, 0, 0)
+            for p in pts3D { centroid += p }
+            centroid /= Float(max(pts3D.count, 1))
+            let fwd = simd_normalize(centroid - cam)
+            let upRef = abs(fwd.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
+            let right = simd_normalize(simd_cross(fwd, upRef))
+            let up = simd_cross(right, fwd)
+            let c2w = simd_float4x4(
+                SIMD4<Float>(right, 0),
+                SIMD4<Float>(up, 0),
+                SIMD4<Float>(-fwd, 0),
+                SIMD4<Float>(cam, 1)
+            )
+            let w2c = c2w.inverse
+
+            for (pi, p) in pts3D.enumerated() {
+                let lp = w2c * SIMD4<Float>(p, 1)
+                let z = -lp.z
+                guard z > 0.15, z < 15.0 else { continue }
+                let px = Int((fx * (lp.x / z) + cx).rounded())
+                let py = Int((-fy * (lp.y / z) + cy).rounded())
+                guard px >= 0, px < w, py >= 0, py < h else { continue }
+                let cell = py * w + px
+                if depths[cell] == 0 || z < depths[cell] {
+                    depths[cell] = z
+                    conf[cell] = 0.85
+                    let col = hasColors ? cloud.vertexColors[pi] : [UInt8(180), 180, 180]
+                    rgba[cell * 4 + 0] = col[0]
+                    rgba[cell * 4 + 1] = col[1]
+                    rgba[cell * 4 + 2] = col[2]
+                    rgba[cell * 4 + 3] = 255
+                }
+            }
+
+            let input = FusionDepthInput(
+                width: w, height: h, depths: depths, confidence: conf, rgbBytes: rgba,
+                camToWorld: c2w, fx: fx, fy: fy, cx: cx, cy: cy, isLiDAR: false
+            )
+            _ = await tsdf.integrate(input, sampleStride: 1, frameBaseWeight: 1.0, preferGPU: false)
+            continuation.yield(ReconstructionProgress(
+                fractionCompleted: 0.2 + 0.6 * Double(idx + 1) / Double(sampledCams.count),
+                stage: .denseReconstruction,
+                message: "正在融合 3D 立体体素特征（视角 \(idx + 1)/\(sampledCams.count)）..."
+            ))
+        }
+
+        let rawMesh = await tsdf.extractFullTerrainMesh(minConfidenceWeight: 0.5)
+        let cleaned = MeshPostProcessor.cleanAndSmooth(rawMesh, smoothingIterations: 2, minComponentTriangles: 8)
         try meshIO.writeOBJ(cleaned, to: outputModelURL)
         continuation.yield(ReconstructionProgress(
             fractionCompleted: 1.0,
             stage: .completed,
-            message: "CPU 地形网格重建完成（\(cleaned.triangles.count) 三角面）",
+            message: "3D 立体网格重建完成（\(cleaned.triangles.count) 三角面）",
             outputModelURL: outputModelURL
         ))
     }
