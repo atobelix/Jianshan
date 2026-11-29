@@ -174,21 +174,48 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
 
     private func emitWireframeIfNeeded(from surfels: [CaptureSurfelMap.Surfel]) {
         let now = Date()
-        guard now.timeIntervalSince(lastWireframeAt) >= 0.45, surfels.count >= 16 else { return }
+        guard now.timeIntervalSince(lastWireframeAt) >= 0.45,
+              surfels.count >= 16,
+              let lastFrame = engineFrames.last else { return }
         lastWireframeAt = now
         let tsdf = liveTSDF
         let callback = onWireframe
-        let pts: [[Double]] = surfels.prefix(1800).map { [Double($0.position.x), Double($0.position.y), Double($0.position.z)] }
-        let cols: [[UInt8]] = surfels.prefix(1800).map {
-            [
-                UInt8(clamping: Int(($0.color.x * 255).rounded())),
-                UInt8(clamping: Int(($0.color.y * 255).rounded())),
-                UInt8(clamping: Int(($0.color.z * 255).rounded()))
-            ]
-        }
-        let camPos: SIMD3<Float> = engineFrames.last.map { FrameSubsampler.cameraCenter(viewmat: $0.viewmat) } ?? .zero
+        let c2w = PoseConversion.cameraToWorld(fromViewmat: lastFrame.viewmat)
+        let vm = lastFrame.viewmat
+        let snapped = Array(surfels.prefix(2400))
+
         Task.detached(priority: .utility) {
-            _ = await tsdf.integrate(points: pts, colors: cols, cameraPosition: camPos, frameWeight: 1.0)
+            let w = 64, h = 64
+            let fx: Float = 56, fy: Float = 56, cx: Float = 32, cy: Float = 32
+            var depths = [Float](repeating: 0, count: w * h)
+            var conf = [Float](repeating: 0, count: w * h)
+            var rgba = [UInt8](repeating: 0, count: w * h * 4)
+
+            for s in snapped {
+                let p = s.position
+                let lx = vm[0] * p.x + vm[1] * p.y + vm[2] * p.z + vm[3]
+                let ly = vm[4] * p.x + vm[5] * p.y + vm[6] * p.z + vm[7]
+                let lz = vm[8] * p.x + vm[9] * p.y + vm[10] * p.z + vm[11]
+                guard lz > 0.15, lz < 15.0 else { continue }
+                let px = Int((fx * (lx / lz) + cx).rounded())
+                let py = Int((fy * (ly / lz) + cy).rounded())
+                guard px >= 0, px < w, py >= 0, py < h else { continue }
+                let cell = py * w + px
+                if depths[cell] == 0 || lz < depths[cell] {
+                    depths[cell] = lz
+                    conf[cell] = 0.85
+                    rgba[cell * 4 + 0] = UInt8(clamping: Int((s.color.x * 255).rounded()))
+                    rgba[cell * 4 + 1] = UInt8(clamping: Int((s.color.y * 255).rounded()))
+                    rgba[cell * 4 + 2] = UInt8(clamping: Int((s.color.z * 255).rounded()))
+                    rgba[cell * 4 + 3] = 255
+                }
+            }
+
+            let input = FusionDepthInput(
+                width: w, height: h, depths: depths, confidence: conf, rgbBytes: rgba,
+                camToWorld: c2w, fx: fx, fy: fy, cx: cx, cy: cy, isLiDAR: false
+            )
+            _ = await tsdf.integrate(input, sampleStride: 1, frameBaseWeight: 1.0, preferGPU: false)
             let mesh = await tsdf.extractFullTerrainMesh(minConfidenceWeight: 0.45)
             guard !mesh.triangles.isEmpty else { return }
             var lineVerts: [SIMD3<Float>] = []
