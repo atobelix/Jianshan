@@ -1,6 +1,8 @@
 import Foundation
+import Metal
 import simd
 import JianshanDomain
+import ProjectStorage
 import GeometryCore
 import GaussianEngine
 #if canImport(UIKit)
@@ -110,6 +112,20 @@ public actor SpatialReconstructionPipeline: TerrainReconstructor {
         ))
 
         let allFrames = try loadAllKeyframes(from: inputFramesDirectory)
+
+        // Pre-Apple7 GPUs (A12/A13, e.g. iPhone XS Max) do not support MLX / Slang SIMD-group kernels.
+        // Fall back cleanly to pure-CPU SparseTerrainMeshReconstructor using the captured RGB point cloud.
+        let supportsApple7GPU = MTLCreateSystemDefaultDevice()?.supportsFamily(.apple7) ?? false
+        if !supportsApple7GPU {
+            try runLegacyCPUFallback(
+                projectBundleDir: projectBundleDir,
+                frames: allFrames,
+                outputModelURL: outputModelURL,
+                quality: quality,
+                continuation: continuation
+            )
+            return
+        }
 
         // Stage 1: Frame Quality Filtering
         let stage1File = reconDir.appendingPathComponent("stage1_filtered.json")
@@ -239,6 +255,45 @@ public actor SpatialReconstructionPipeline: TerrainReconstructor {
             stage: .completed,
             message: "重建完成（\(pipelineOut.gaussianCount) 高斯，\(pipelineOut.meshTriangleCount) 网格三角面）",
             outputModelURL: pipelineOut.spzURL
+        ))
+    }
+
+    private func runLegacyCPUFallback(
+        projectBundleDir: URL,
+        frames: [KeyframeMeta],
+        outputModelURL: URL,
+        quality: ReconstructionQuality,
+        continuation: AsyncThrowingStream<ReconstructionProgress, Error>.Continuation
+    ) throws {
+        continuation.yield(ReconstructionProgress(
+            fractionCompleted: 0.15,
+            stage: .preparing,
+            message: "当前设备 GPU 不支持 3DGS SIMD 核，正在切换至高精度 CPU 地形网格重建..."
+        ))
+        let cloudURL = projectBundleDir.appendingPathComponent("preview_cloud.ply")
+        let meshIO = TerrainMeshIO()
+        let cloud = try meshIO.readPLY(from: cloudURL)
+        var sumG = SIMD3<Float>(0, 0, 0)
+        var gCount = 0
+        for kf in frames where kf.gravityVector.count == 3 {
+            sumG += SIMD3<Float>(kf.gravityVector[0], kf.gravityVector[1], kf.gravityVector[2])
+            gCount += 1
+        }
+        let meanG = gCount > 0 ? (sumG / Float(gCount)) : SIMD3<Float>(0, -1, 0)
+        let reconstructor = SparseTerrainMeshReconstructor()
+        let rawMesh = try reconstructor.buildTerrainMesh(
+            from: cloud.vertices,
+            colors: cloud.vertexColors,
+            meanGravity: meanG,
+            quality: quality
+        )
+        let cleaned = MeshPostProcessor.cleanAndSmooth(rawMesh, smoothingIterations: 2, minComponentTriangles: 12)
+        try meshIO.writeOBJ(cleaned, to: outputModelURL)
+        continuation.yield(ReconstructionProgress(
+            fractionCompleted: 1.0,
+            stage: .completed,
+            message: "CPU 地形网格重建完成（\(cleaned.triangles.count) 三角面）",
+            outputModelURL: outputModelURL
         ))
     }
 

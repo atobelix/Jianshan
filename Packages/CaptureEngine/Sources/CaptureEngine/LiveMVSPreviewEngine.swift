@@ -68,8 +68,7 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
         cameraToWorld: simd_float4x4,
         sparsePoints: [SIMD3<Float>]
     ) {
-        guard Self.supportsApple7GPU,
-              width >= 16, height >= 16,
+        guard width >= 16, height >= 16,
               rgb.count == width * height * 3 else {
             return
         }
@@ -81,10 +80,12 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
 
         let viewmat = PoseConversion.viewmat(fromCameraToWorld: cameraToWorld)
         queue.async { [self] in
-            if !sparsePoints.isEmpty {
-                engine.addSparsePoints(sparsePoints)
+            guard accept else {
+                if Self.supportsApple7GPU && !sparsePoints.isEmpty {
+                    engine.addSparsePoints(sparsePoints)
+                }
+                return
             }
-            guard accept else { return }
             defer {
                 lock.lock()
                 backlog = max(0, backlog - 1)
@@ -95,6 +96,19 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
             lock.unlock()
             if isStopped { return }
 
+            if !Self.supportsApple7GPU {
+                submitCPUFallbackSurfels(
+                    rgb: rgb, width: width, height: height,
+                    intrinsics: intrinsics, viewmat: viewmat,
+                    sparsePoints: sparsePoints
+                )
+                return
+            }
+
+            if !sparsePoints.isEmpty {
+                engine.addSparsePoints(sparsePoints)
+            }
+
             if kernelReady == nil {
                 do {
                     _ = try SlangCompiledKernel.load(name: "improved_census_transform")
@@ -103,7 +117,14 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
                     kernelReady = false
                 }
             }
-            guard kernelReady == true else { return }
+            guard kernelReady == true else {
+                submitCPUFallbackSurfels(
+                    rgb: rgb, width: width, height: height,
+                    intrinsics: intrinsics, viewmat: viewmat,
+                    sparsePoints: sparsePoints
+                )
+                return
+            }
 
             let s = max(1, (max(width, height) + targetLongSide - 1) / targetLongSide)
             let image = StreamingMVS.boxDownscale(MLXArray(rgb, [height, width, 3]), factor: s)
@@ -148,7 +169,58 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
         stopped = true
         lock.unlock()
         queue.sync {
-            MLX.GPU.clearCache()
+            if Self.supportsApple7GPU {
+                MLX.GPU.clearCache()
+            }
         }
+    }
+
+    /// Pure-CPU/SIMD fallback for A12/A13 devices (iPhone XS Max, 11, SE2) where MLX/Slang SIMD-group
+    /// kernels are unavailable: projects ARKit sparse points into the RGB frame and populates `CaptureSurfelMap`.
+    private func submitCPUFallbackSurfels(
+        rgb: [UInt8],
+        width: Int,
+        height: Int,
+        intrinsics: Intrinsics,
+        viewmat: [Float],
+        sparsePoints: [SIMD3<Float>]
+    ) {
+        guard !sparsePoints.isEmpty, viewmat.count == 16, intrinsics.fx > 1 else { return }
+        let camCenter = FrameSubsampler.cameraCenter(viewmat: viewmat)
+        let frameIndex = engineFrames.count
+        engineFrames.append((intrinsics: intrinsics, viewmat: viewmat))
+
+        var inserted = 0
+        for pt in sparsePoints {
+            let cx = viewmat[0] * pt.x + viewmat[1] * pt.y + viewmat[2] * pt.z + viewmat[3]
+            let cy = viewmat[4] * pt.x + viewmat[5] * pt.y + viewmat[6] * pt.z + viewmat[7]
+            let cz = viewmat[8] * pt.x + viewmat[9] * pt.y + viewmat[10] * pt.z + viewmat[11]
+            guard cz > 0.15, cz < 25.0 else { continue }
+
+            let u = Int((intrinsics.fx * (cx / cz) + intrinsics.cx).rounded())
+            let v = Int((intrinsics.fy * (cy / cz) + intrinsics.cy).rounded())
+            guard u >= 0, u < width, v >= 0, v < height else { continue }
+
+            let idx = (v * width + u) * 3
+            let r = Float(rgb[idx]) / 255.0
+            let g = Float(rgb[idx + 1]) / 255.0
+            let b = Float(rgb[idx + 2]) / 255.0
+            let normal = simd_normalize(camCenter - pt)
+            let pixelSize = max(0.008, cz / intrinsics.fx)
+
+            surfelMap.insert(
+                position: pt,
+                normal: normal,
+                color: SIMD3<Float>(r, g, b),
+                pixelSize: pixelSize,
+                cameraCenter: camCenter,
+                frame: frameIndex
+            )
+            inserted += 1
+        }
+        guard inserted > 0 else { return }
+        let snapshot = surfelMap.snapshot()
+        let activeCells = surfelMap.cellCounts.reduce(0, +)
+        onSurfels(snapshot, activeCells)
     }
 }
