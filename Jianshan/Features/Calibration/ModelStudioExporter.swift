@@ -20,23 +20,21 @@ enum ModelStudioExporter {
 
         switch format {
         case .spz:
-            guard let rel = project.splatSPZRelativePath else {
-                throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "当前项目尚未生成 3DGS (.spz) 场景文件。"])
-            }
-            let srcURL = bundle.appendingPathComponent(rel)
+            let spzRel = project.splatModelRelativePath ?? "outputs/scene.spz"
+            let srcURL = bundle.appendingPathComponent(spzRel)
             guard FileManager.default.fileExists(atPath: srcURL.path) else {
-                throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到 3DGS (.spz) 源文件。"])
+                throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "当前项目尚未生成 3DGS (.spz) 场景文件。"])
             }
             try? FileManager.default.removeItem(at: outURL)
             try FileManager.default.copyItem(at: srcURL, to: outURL)
             return (outURL, filename)
         case .ply3dgs:
-            guard let rel = project.splatPLYRelativePath else {
+            let plyCandidates = [
+                bundle.appendingPathComponent("outputs/scene.ply"),
+                project.splatModelRelativePath.map { bundle.appendingPathComponent($0).deletingPathExtension().appendingPathExtension("ply") }
+            ].compactMap { $0 }
+            guard let srcURL = plyCandidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }) else {
                 throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "当前项目尚未生成 3DGS (.ply) 场景文件。"])
-            }
-            let srcURL = bundle.appendingPathComponent(rel)
-            guard FileManager.default.fileExists(atPath: srcURL.path) else {
-                throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到 3DGS (.ply) 源文件。"])
             }
             try? FileManager.default.removeItem(at: outURL)
             try FileManager.default.copyItem(at: srcURL, to: outURL)
