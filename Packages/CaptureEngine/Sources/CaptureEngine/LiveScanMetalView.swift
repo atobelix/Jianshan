@@ -9,8 +9,9 @@ import os
 
 /// Single-MTKView live scan renderer (Pure Metal, Apple5 / A12+ compatible):
 /// - Pass 0: Zero-copy `CVMetalTextureCache` YCbCr -> RGB camera feed (60fps, zero lag).
-/// - Pass 1a (recording only): Subtle translucent teal surface fill of the single continuous adaptive mesh.
-/// - Pass 1b (recording only): Crisp theme-teal triangle wireframe edges showing live subdivision.
+/// - Pass 1a (recording only): Z-buffered translucent coverage surface of the single continuous adaptive mesh
+///   (warm amber on coarse uncovered areas, calm theme-teal on tightly fitted refined areas).
+/// - Pass 1b (recording only): Depth-biased crisp triangle wireframe edges showing live subdivision.
 /// - Pass 2 (recording only): Semi-transparent camera frustum trajectory lines.
 public final class LiveScanMetalView: MTKView, MTKViewDelegate {
     private struct CameraUniforms {
@@ -41,6 +42,8 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
     private var meshWirePSO: MTLRenderPipelineState?
     private var frustumPSO: MTLRenderPipelineState?
     private var depthDisabledDSS: MTLDepthStencilState?
+    private var depthWriteDSS: MTLDepthStencilState?
+    private var depthTestReadOnlyDSS: MTLDepthStencilState?
 
     public init(frame: CGRect = .zero) {
         let dev = MTLCreateSystemDefaultDevice()
@@ -118,6 +121,16 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         offDss.depthCompareFunction = .always
         offDss.isDepthWriteEnabled = false
         depthDisabledDSS = device.makeDepthStencilState(descriptor: offDss)
+
+        let writeDss = MTLDepthStencilDescriptor()
+        writeDss.depthCompareFunction = .lessEqual
+        writeDss.isDepthWriteEnabled = true
+        depthWriteDSS = device.makeDepthStencilState(descriptor: writeDss)
+
+        let readDss = MTLDepthStencilDescriptor()
+        readDss.depthCompareFunction = .lessEqual
+        readDss.isDepthWriteEnabled = false
+        depthTestReadOnlyDSS = device.makeDepthStencilState(descriptor: readDss)
     }
 
     public func updateARFrame(_ frame: ARFrame) {
@@ -141,8 +154,8 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         }
         let fillCapped = Array(data.fillVertices.prefix(90_000))
         let edgeCapped = Array(data.edgeVertices.prefix(180_000))
-        guard let fBuf = device.makeBuffer(bytes: fillCapped, length: fillCapped.count * MemoryLayout<SIMD3<Float>>.stride, options: .storageModeShared),
-              let eBuf = device.makeBuffer(bytes: edgeCapped, length: edgeCapped.count * MemoryLayout<SIMD3<Float>>.stride, options: .storageModeShared) else {
+        guard let fBuf = device.makeBuffer(bytes: fillCapped, length: fillCapped.count * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared),
+              let eBuf = device.makeBuffer(bytes: edgeCapped, length: edgeCapped.count * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared) else {
             return
         }
         stateLock.withLock {
@@ -169,17 +182,17 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
             (SIMD3(-w, h, d), SIMD3(w, h, d)), (SIMD3(w, h, d), SIMD3(w, -h, d)),
             (SIMD3(w, -h, d), SIMD3(-w, -h, d)), (SIMD3(-w, -h, d), SIMD3(-w, h, d))
         ]
-        var pts: [SIMD3<Float>] = []
+        var pts: [SIMD4<Float>] = []
         pts.reserveCapacity(transforms.count * 16)
         for m in transforms.suffix(60) {
             for (a, b) in localEdges {
                 let wa = m * SIMD4<Float>(a, 1.0)
                 let wb = m * SIMD4<Float>(b, 1.0)
-                pts.append(SIMD3<Float>(wa.x, wa.y, wa.z))
-                pts.append(SIMD3<Float>(wb.x, wb.y, wb.z))
+                pts.append(SIMD4<Float>(wa.x, wa.y, wa.z, 1.0))
+                pts.append(SIMD4<Float>(wb.x, wb.y, wb.z, 1.0))
             }
         }
-        guard let buf = device.makeBuffer(bytes: pts, length: pts.count * MemoryLayout<SIMD3<Float>>.stride, options: .storageModeShared) else {
+        guard let buf = device.makeBuffer(bytes: pts, length: pts.count * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared) else {
             return
         }
         stateLock.withLock {
@@ -216,7 +229,7 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
             return
         }
 
-        // Pass 0: Zero-copy YCbCr camera background
+        // Pass 0: Zero-copy YCbCr camera background (does not touch depth buffer)
         if let cameraPSO, let depthDisabledDSS, let textureCache,
            let (yTex, cbcrTex) = makeCameraTextures(from: frame.capturedImage, cache: textureCache) {
             let disp = frame.displayTransform(for: .portrait, viewportSize: viewSize).inverted()
@@ -244,21 +257,23 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         let projMat = frame.camera.projectionMatrix(for: .portrait, viewportSize: viewSize, zNear: 0.05, zFar: 25.0)
         var meshU = MeshUniforms(viewProjection: projMat * viewMat)
 
-        // Pass 1a: Translucent coverage fill of the single continuous adaptive mesh
+        // Pass 1a: Z-buffered translucent coverage fill of the single continuous adaptive mesh
         if let fBuf = snapshot.fillBuffer, snapshot.fillVertexCount >= 3,
-           let meshFillPSO, let depthDisabledDSS {
+           let meshFillPSO, let depthWriteDSS {
             enc.setRenderPipelineState(meshFillPSO)
-            enc.setDepthStencilState(depthDisabledDSS)
+            enc.setDepthStencilState(depthWriteDSS)
+            enc.setDepthBias(0, slopeScale: 0, clamp: 0)
             enc.setVertexBuffer(fBuf, offset: 0, index: 0)
             enc.setVertexBytes(&meshU, length: MemoryLayout<MeshUniforms>.stride, index: 1)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: snapshot.fillVertexCount)
         }
 
-        // Pass 1b: Crisp theme-teal triangle wireframe edges
+        // Pass 1b: Depth-biased crisp triangle wireframe edges sitting cleanly on top of the surface
         if let wBuf = snapshot.wireframeBuffer, snapshot.wireframeVertexCount >= 2,
-           let meshWirePSO, let depthDisabledDSS {
+           let meshWirePSO, let depthTestReadOnlyDSS {
             enc.setRenderPipelineState(meshWirePSO)
-            enc.setDepthStencilState(depthDisabledDSS)
+            enc.setDepthStencilState(depthTestReadOnlyDSS)
+            enc.setDepthBias(-1.5, slopeScale: -1.5, clamp: 0)
             enc.setVertexBuffer(wBuf, offset: 0, index: 0)
             enc.setVertexBytes(&meshU, length: MemoryLayout<MeshUniforms>.stride, index: 1)
             enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: snapshot.wireframeVertexCount)
@@ -266,9 +281,10 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
 
         // Pass 2: Camera frustum trajectory lines
         if let fBuf = snapshot.frustumBuffer, snapshot.frustumVertexCount >= 2,
-           let frustumPSO, let depthDisabledDSS {
+           let frustumPSO, let depthTestReadOnlyDSS {
             enc.setRenderPipelineState(frustumPSO)
-            enc.setDepthStencilState(depthDisabledDSS)
+            enc.setDepthStencilState(depthTestReadOnlyDSS)
+            enc.setDepthBias(0, slopeScale: 0, clamp: 0)
             enc.setVertexBuffer(fBuf, offset: 0, index: 0)
             enc.setVertexBytes(&meshU, length: MemoryLayout<MeshUniforms>.stride, index: 1)
             enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: snapshot.frustumVertexCount)

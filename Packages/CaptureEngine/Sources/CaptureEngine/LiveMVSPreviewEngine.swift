@@ -4,8 +4,8 @@ import SpatialFusionCore
 
 /// Universal live Pure-Metal MVS + Single Continuous Adaptive Subdividing Mesh engine.
 /// Zero MLX dependency — runs identically on iPhone XS Max (A12 / Apple5) and all newer iPhones.
-/// Eliminates floating air outliers via multi-view geometric consistency and drives ONE connected
-/// adaptive triangle mesh that starts coarse and splits into finer triangles to hug real 3D geometry.
+/// Combines immediate ARKit VIO 3D feature anchoring with multi-view-consistent Pure-Metal MVS
+/// dense depth to drive ONE unbroken adaptive triangle mesh that hugs real 3D surfaces.
 public final class LiveMVSPreviewEngine: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.jianshan.live-mvs", qos: .userInitiated)
@@ -39,7 +39,30 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
         }
     }
 
-    /// Submits one downscaled RGB keyframe (recommended ~192x144) off the ARSession callback thread.
+    /// Immediately anchors and drapes the single continuous mesh onto real-time ARKit 3D VIO points
+    /// so the user sees ONE connected mesh hugging the scene right from frame 1 of recording.
+    public func submitARKitPoints(
+        points: [SIMD3<Float>],
+        cameraTransform: simd_float4x4
+    ) {
+        lock.lock()
+        let isStopped = stopped
+        lock.unlock()
+        if isStopped { return }
+
+        queue.async { [self] in
+            lock.lock()
+            let stoppedNow = stopped
+            lock.unlock()
+            if stoppedNow { return }
+
+            if let meshData = adaptiveMesh.integrateARKitPoints(points: points, cameraTransform: cameraTransform) {
+                onMeshUpdated(meshData)
+            }
+        }
+    }
+
+    /// Submits one downscaled RGB keyframe (~256px long side) off the ARSession callback thread.
     public func submit(
         rgba: [UInt8],
         luma: [UInt8],
@@ -91,44 +114,44 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
                 census: census
             )
 
-            // Select optimal baseline reference frames from the sliding window
+            // Require >= 6.5cm baseline so triangulation parallax is accurate
             let refs = PureMetalMVSEngine.selectReferences(
                 target: kf,
                 candidates: keyframes,
                 maxRefs: 3,
-                minBaseline: 0.035,
-                maxBaseline: 1.0,
+                minBaseline: 0.065,
+                maxBaseline: 1.2,
                 maxAngleDeg: 40.0
             )
 
             if !refs.isEmpty,
                let raw = mvs.estimateDepth(target: kf, references: refs, depthMin: 0.25, depthMax: 4.5, numDepths: 48),
-               raw.validPixelCount >= 120 {
+               raw.validPixelCount >= 140 {
                 kf.rawDepth = raw.depths
                 kf.rawConf = raw.confidence
 
-                // Multi-view geometric consistency check against previous frames with depth maps
+                // ALWAYS require multi-view consistency against at least 1 neighbor before deforming the mesh
                 let nbDepths: [(kf: PureMetalMVSEngine.Keyframe, depth: [Float])] = keyframes.compactMap { prev in
                     guard let d = prev.rawDepth else { return nil }
                     return (prev, d)
                 }
-                let finalDepth: PureMetalMVSEngine.DepthResult
                 if !nbDepths.isEmpty {
-                    finalDepth = mvs.filterConsistency(
+                    let finalDepth = mvs.filterConsistency(
                         target: kf,
                         targetDepth: raw.depths,
                         targetConf: raw.confidence,
                         neighbors: Array(nbDepths.suffix(4)),
                         minConsistent: 1,
-                        maxRelError: 0.045
+                        maxRelError: 0.05
                     )
-                } else {
-                    finalDepth = raw
-                }
-
-                if finalDepth.validPixelCount >= 80,
-                   let meshData = adaptiveMesh.integrate(keyframe: kf, depth: finalDepth.depths, confidence: finalDepth.confidence) {
-                    onMeshUpdated(meshData)
+                    if finalDepth.validPixelCount >= 80,
+                       let meshData = adaptiveMesh.integrateMVSDepth(
+                           keyframe: kf,
+                           depth: finalDepth.depths,
+                           confidence: finalDepth.confidence
+                       ) {
+                        onMeshUpdated(meshData)
+                    }
                 }
             }
 

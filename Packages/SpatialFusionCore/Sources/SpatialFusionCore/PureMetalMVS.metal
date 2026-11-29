@@ -2,8 +2,8 @@
 using namespace metal;
 
 // Pure-Metal Multi-View Stereo kernels (Apple5 / A12+ compatible, zero Apple7 SIMD-group intrinsics).
-// Implements Improved 5x5 Census Transform, Multi-View Plane-Sweep Cost Volume, Edge-Preserving
-// Spatial Cost Aggregation, Sub-Pixel Winner-Take-All Depth, and Multi-View Geometric Consistency.
+// Implements Improved 5x5 Census Transform, Bilinear Sub-Pixel Multi-View Plane-Sweep Cost Volume,
+// Edge-Preserving Spatial Cost Aggregation, Sub-Pixel Winner-Take-All Depth, and 3x3 Consistency Filter.
 
 struct MVSCensusParams {
     uint width;
@@ -80,7 +80,7 @@ kernel void mvs_census_5x5(
     censusOut[y * w + x] = bits;
 }
 
-// 2. Multi-View Plane-Sweep Census Cost Volume ([H, W, K] uchar in 0..25)
+// 2. Bilinear Sub-Pixel Multi-View Plane-Sweep Census Cost Volume ([H, W, K] uchar in 0..250 = 10x Hamming)
 kernel void mvs_plane_sweep_cost(
     device const uint* targetCensus [[buffer(0)]],
     device const uint* refCensuses [[buffer(1)]],
@@ -100,8 +100,8 @@ kernel void mvs_plane_sweep_cost(
     float rz = z;
 
     uint stride = p.width * p.height;
-    uint best1 = 25u;
-    uint best2 = 25u;
+    float best1 = 25.0f;
+    float best2 = 25.0f;
     uint validCount = 0u;
 
     for (uint m = 0u; m < p.numRefs; ++m) {
@@ -111,12 +111,24 @@ kernel void mvs_plane_sweep_cost(
         float pz = rv.r20 * rx + rv.r21 * ry + rv.r22 * rz + rv.tz;
         if (pz <= 0.1f) continue;
 
-        int u = int(round(rv.fx * (px / pz) + rv.cx));
-        int v = int(round(rv.fy * (py / pz) + rv.cy));
-        if (u < 2 || u >= int(p.width) - 2 || v < 2 || v >= int(p.height) - 2) continue;
+        float uf = rv.fx * (px / pz) + rv.cx;
+        float vf = rv.fy * (py / pz) + rv.cy;
+        int u0 = int(floor(uf));
+        int v0 = int(floor(vf));
+        if (u0 < 2 || u0 >= int(p.width) - 3 || v0 < 2 || v0 >= int(p.height) - 3) continue;
 
-        uint cRef = refCensuses[m * stride + uint(v) * p.width + uint(u)];
-        uint dist = popcount(cTarget ^ cRef);
+        float fu = uf - float(u0);
+        float fv = vf - float(v0);
+        uint refBase = m * stride;
+        uint row0 = refBase + uint(v0) * p.width + uint(u0);
+        uint row1 = row0 + p.width;
+
+        float d00 = float(popcount(cTarget ^ refCensuses[row0]));
+        float d10 = float(popcount(cTarget ^ refCensuses[row0 + 1u]));
+        float d01 = float(popcount(cTarget ^ refCensuses[row1]));
+        float d11 = float(popcount(cTarget ^ refCensuses[row1 + 1u]));
+        float dist = mix(mix(d00, d10, fu), mix(d01, d11, fu), fv);
+
         if (dist < best1) {
             best2 = best1;
             best1 = dist;
@@ -126,16 +138,16 @@ kernel void mvs_plane_sweep_cost(
         validCount++;
     }
 
-    uint outCost = 25u;
+    float outCost = 25.0f;
     if (validCount >= 2u) {
-        outCost = (best1 + best2 + 1u) >> 1;
+        outCost = 0.5f * (best1 + best2);
     } else if (validCount == 1u) {
         outCost = best1;
     }
-    costVolume[pixIdx * p.numDepths + gid.z] = uchar(min(outCost, 25u));
+    costVolume[pixIdx * p.numDepths + gid.z] = uchar(clamp(outCost * 10.0f, 0.0f, 250.0f));
 }
 
-// 3. Edge-Preserving 5x5 Spatial Cost Aggregation (replaces Apple7 SIMD SGM with A12-native bilateral filter)
+// 3. Edge-Preserving 5x5 Spatial Cost Aggregation (A12-native bilateral filter)
 kernel void mvs_cost_aggregate_5x5(
     device const uchar* costIn [[buffer(0)]],
     device const uchar* luma [[buffer(1)]],
@@ -161,8 +173,9 @@ kernel void mvs_cost_aggregate_5x5(
             int sx = clamp(x + dx, 0, w - 1);
             int nIdx = sy * w + sx;
             float diff = abs(float(luma[nIdx]) - centerLuma);
-            float wt = exp(-diff * 0.06f) * (1.0f / (1.0f + 0.15f * float(dx * dx + dy * dy)));
-            cSum += wt * float(costIn[uint(nIdx) * K + k]);
+            float wt = exp(-diff * 0.055f) * (1.0f / (1.0f + 0.14f * float(dx * dx + dy * dy)));
+            // costIn is stored as 10x Hamming (0..250)
+            cSum += wt * (float(costIn[uint(nIdx) * K + k]) * 0.1f);
             wSum += wt;
         }
     }
@@ -194,8 +207,8 @@ kernel void mvs_wta_depth(
         }
     }
 
-    // Reject completely unmatched / high-cost pixels (> 13.5 Hamming out of 25)
-    if (bestC > 3456u || bestK == 0u || bestK + 1u >= K) {
+    // Reject unmatched / high-cost pixels (> 15.5 Hamming out of 25)
+    if (bestC > 3968u || bestK == 0u || bestK + 1u >= K) {
         depthOut[pixIdx] = 0.0f;
         confOut[pixIdx] = 0.0f;
         return;
@@ -211,7 +224,7 @@ kernel void mvs_wta_depth(
 
     float bestF = max(float(bestC), 1.0f);
     float ratio = (float(secondC) - float(bestC)) / bestF;
-    if (ratio < 0.08f) {
+    if (ratio < 0.045f) {
         depthOut[pixIdx] = 0.0f;
         confOut[pixIdx] = 0.0f;
         return;
@@ -230,10 +243,10 @@ kernel void mvs_wta_depth(
     float z = 1.0f / max(invZ, 1e-4f);
 
     depthOut[pixIdx] = z;
-    confOut[pixIdx] = clamp(ratio * 2.5f, 0.15f, 1.0f);
+    confOut[pixIdx] = clamp(ratio * 3.0f, 0.15f, 1.0f);
 }
 
-// 5. Multi-View Geometric Depth Consistency Filter (eliminates floating air outliers)
+// 5. Multi-View Geometric Depth Consistency Filter with 3x3 tolerance (eliminates floating air outliers)
 kernel void mvs_consistency_filter(
     device const float* targetDepth [[buffer(0)]],
     device const float* targetConf [[buffer(1)]],
@@ -273,14 +286,26 @@ kernel void mvs_consistency_filter(
         int v = int(round(nb.fy * (py / pz) + nb.cy));
         if (u < 1 || u >= int(p.width) - 1 || v < 1 || v >= int(p.height) - 1) continue;
 
-        float nbZ = neighborDepths[m * stride + uint(v) * p.width + uint(u)];
-        if (nbZ <= 0.12f) continue;
+        // Check 3x3 neighborhood around projected pixel to tolerate sub-pixel discretization
+        float bestErr = 1e9f;
+        float bestNbZ = 0.0f;
+        uint base = m * stride;
+        for (int dy = -1; dy <= 1; ++dy) {
+            uint row = base + uint(v + dy) * p.width;
+            for (int dx = -1; dx <= 1; ++dx) {
+                float nbZ = neighborDepths[row + uint(u + dx)];
+                if (nbZ <= 0.12f) continue;
+                float err = abs(nbZ - pz) / max(pz, 0.15f);
+                if (err < bestErr) {
+                    bestErr = err;
+                    bestNbZ = nbZ;
+                }
+            }
+        }
 
-        float relErr = abs(nbZ - pz) / max(pz, 0.15f);
-        if (relErr <= p.maxRelError) {
+        if (bestErr <= p.maxRelError && bestNbZ > 0.12f) {
             consistentCount++;
-            // Back-project scale ratio into target frame depth for smooth averaging
-            zSum += z * (nbZ / pz);
+            zSum += z * (bestNbZ / pz);
         }
     }
 

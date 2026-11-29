@@ -164,9 +164,9 @@ public actor SpatialReconstructionPipeline: TerrainReconstructor {
                 target: mvsFrames[i],
                 candidates: mvsFrames,
                 maxRefs: 4,
-                minBaseline: 0.03,
-                maxBaseline: 1.5,
-                maxAngleDeg: 45.0
+                minBaseline: 0.02,
+                maxBaseline: 1.8,
+                maxAngleDeg: 55.0
             )
             if !refs.isEmpty,
                let raw = pureMetalMVS.estimateDepth(target: mvsFrames[i], references: refs, depthMin: 0.22, depthMax: 5.0, numDepths: numDepths) {
@@ -191,24 +191,35 @@ public actor SpatialReconstructionPipeline: TerrainReconstructor {
             let neighbors: [(kf: PureMetalMVSEngine.Keyframe, depth: [Float])] = mvsFrames.enumerated().compactMap { j, other in
                 guard j != i, let d = other.rawDepth else { return nil }
                 let dist = simd_distance(mvsFrames[i].cameraCenter, other.cameraCenter)
-                guard dist >= 0.025, dist <= 1.5 else { return nil }
+                guard dist >= 0.018, dist <= 1.8 else { return nil }
                 return (other, d)
             }
-            let consistent = pureMetalMVS.filterConsistency(
+            // Adaptive consistency: prefer 2-view strict agreement, relax to 1-view if indoor texture is sparse
+            var chosen = pureMetalMVS.filterConsistency(
                 target: mvsFrames[i],
                 targetDepth: rawD,
                 targetConf: rawC,
                 neighbors: Array(neighbors.prefix(6)),
                 minConsistent: neighbors.count >= 2 ? 2 : 1,
-                maxRelError: 0.04
+                maxRelError: 0.05
             )
-            guard consistent.validPixelCount >= 80 else { continue }
+            if chosen.validPixelCount < 150 && !neighbors.isEmpty {
+                chosen = pureMetalMVS.filterConsistency(
+                    target: mvsFrames[i],
+                    targetDepth: rawD,
+                    targetConf: rawC,
+                    neighbors: Array(neighbors.prefix(6)),
+                    minConsistent: 1,
+                    maxRelError: 0.075
+                )
+            }
+            guard chosen.validPixelCount >= 60 else { continue }
 
             let fusionInput = FusionDepthInput(
                 width: mvsFrames[i].width,
                 height: mvsFrames[i].height,
-                depths: consistent.depths,
-                confidence: consistent.confidence,
+                depths: chosen.depths,
+                confidence: chosen.confidence,
                 rgbBytes: mvsFrames[i].rgba,
                 camToWorld: mvsFrames[i].cameraToWorld,
                 fx: mvsFrames[i].fx,
@@ -227,8 +238,38 @@ public actor SpatialReconstructionPipeline: TerrainReconstructor {
             ))
         }
 
+        // If strict multi-view consistency yielded too few frames (e.g. subtle indoor motion),
+        // fuse high-confidence MVS depths directly so valid captures still reconstruct cleanly.
+        if integratedFrames < 2 {
+            for i in mvsFrames.indices {
+                guard let rawD = mvsFrames[i].rawDepth, let rawC = mvsFrames[i].rawConf else { continue }
+                var filteredD = [Float](repeating: 0, count: rawD.count)
+                var valid = 0
+                for p in rawD.indices where rawD[p] > 0.15 && rawC[p] >= 0.20 {
+                    filteredD[p] = rawD[p]
+                    valid += 1
+                }
+                guard valid >= 60 else { continue }
+                let fusionInput = FusionDepthInput(
+                    width: mvsFrames[i].width,
+                    height: mvsFrames[i].height,
+                    depths: filteredD,
+                    confidence: rawC,
+                    rgbBytes: mvsFrames[i].rgba,
+                    camToWorld: mvsFrames[i].cameraToWorld,
+                    fx: mvsFrames[i].fx,
+                    fy: mvsFrames[i].fy,
+                    cx: mvsFrames[i].cx,
+                    cy: mvsFrames[i].cy,
+                    isLiDAR: false
+                )
+                _ = await tsdf.integrate(fusionInput, sampleStride: 1, frameBaseWeight: 0.8, preferGPU: true)
+                integratedFrames += 1
+            }
+        }
+
         guard integratedFrames >= 2 else {
-            throw ReconstructionError.sessionFailed("多视角匹配深度有效帧不足（请确保拍摄时有足够平移视差且画面纹理清晰）。")
+            throw ReconstructionError.sessionFailed("多视角匹配深度有效帧不足，请缓慢移动并多角度扫描目标物体。")
         }
 
         try checkNotCancelledOrSuspended()
@@ -311,12 +352,43 @@ public actor SpatialReconstructionPipeline: TerrainReconstructor {
     }
 
     private func loadAllKeyframes(from captureDir: URL) throws -> [KeyframeMeta] {
-        let candidates = [
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+
+        // 1. Canonical TerrainProjectBundleStore format: raw_capture/poses.jsonl (one KeyframeMeta JSON per line)
+        let parentDir = captureDir.deletingLastPathComponent()
+        let jsonlCandidates = [
+            parentDir.appendingPathComponent("poses.jsonl"),
+            captureDir.appendingPathComponent("poses.jsonl"),
+            captureDir.appendingPathComponent("raw_capture/poses.jsonl")
+        ]
+        for url in jsonlCandidates where FileManager.default.fileExists(atPath: url.path) {
+            if let content = try? String(contentsOf: url, encoding: .utf8) {
+                let parsed = content
+                    .components(separatedBy: .newlines)
+                    .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                    .compactMap { line -> KeyframeMeta? in
+                        guard let data = line.data(using: .utf8) else { return nil }
+                        return try? decoder.decode(KeyframeMeta.self, from: data)
+                    }
+                if !parsed.isEmpty { return parsed }
+            }
+        }
+
+        // 2. Fallback JSON array format (used by offline fixtures & unit tests)
+        let jsonCandidates = [
             captureDir.appendingPathComponent("keyframes.json"),
+            parentDir.appendingPathComponent("keyframes.json"),
             captureDir.appendingPathComponent("raw_capture/keyframes.json")
         ]
-        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
-            return try JSONDecoder().decode([KeyframeMeta].self, from: Data(contentsOf: url))
+        for url in jsonCandidates where FileManager.default.fileExists(atPath: url.path) {
+            let data = try Data(contentsOf: url)
+            if let arr = try? decoder.decode([KeyframeMeta].self, from: data), !arr.isEmpty {
+                return arr
+            }
+            if let arr = try? JSONDecoder().decode([KeyframeMeta].self, from: data), !arr.isEmpty {
+                return arr
+            }
         }
         throw ReconstructionError.insufficientFrames(minimumRequired: 5)
     }
@@ -324,7 +396,9 @@ public actor SpatialReconstructionPipeline: TerrainReconstructor {
     private func resolveImageURL(for meta: KeyframeMeta, in captureDir: URL) -> URL {
         let direct = captureDir.appendingPathComponent(meta.imageFilename)
         if FileManager.default.fileExists(atPath: direct.path) { return direct }
-        return captureDir.appendingPathComponent("frames").appendingPathComponent(meta.imageFilename)
+        let nested = captureDir.appendingPathComponent("frames").appendingPathComponent(meta.imageFilename)
+        if FileManager.default.fileExists(atPath: nested.path) { return nested }
+        return captureDir.deletingLastPathComponent().appendingPathComponent("frames").appendingPathComponent(meta.imageFilename)
     }
 
     private func decodeFrameForMVS(

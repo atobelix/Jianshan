@@ -160,7 +160,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
 
         let config = ARWorldTrackingConfiguration()
         config.worldAlignment = .gravity
-        config.planeDetection = [.horizontal] // Height prior only (Tier-C fallback); never rendered as plane shards
+        config.planeDetection = [.horizontal, .vertical] // Geometric tracking prior; never rendered as plane shards
         config.isAutoFocusEnabled = true
         config.environmentTexturing = .none
         if supportsLiDAR {
@@ -311,8 +311,12 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             }
         }
 
-        // Only run live depth fusion, wireframe mesh, and AprilTag detection once recording starts
+        // Only run live mesh fitting, dense MVS, and AprilTag detection once recording starts
         if tick.recording {
+            if tick.count % 6 == 0 {
+                let rawPts = frame.rawFeaturePoints?.points ?? []
+                liveMVS?.submitARKitPoints(points: rawPts, cameraTransform: frame.camera.transform)
+            }
             if !tick.depthBusy && shouldTriggerLiveDepth(current: frame.camera.transform, last: tick.lastDepthT, lastTime: tick.lastDepthTime) {
                 scheduleLiveDepthFusion(frame: frame, gravity: tick.gravity)
             }
@@ -354,9 +358,9 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         let imgW = CVPixelBufferGetWidth(frame.capturedImage)
         let imgH = CVPixelBufferGetHeight(frame.capturedImage)
 
-        // Downscale camera frame to ~192px long side for fast Pure-Metal MVS (A12+)
+        // Downscale camera frame to ~256px long side for crisp Pure-Metal MVS (A12+)
         let rawCI = CIImage(cvPixelBuffer: frame.capturedImage)
-        let scale = min(1.0, 192.0 / Double(max(imgW, imgH, 1)))
+        let scale = min(1.0, 256.0 / Double(max(imgW, imgH, 1)))
         let scaledCI = scale < 0.99 ? rawCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : rawCI
         guard let cgImg = liveCIContext.createCGImage(scaledCI, from: scaledCI.extent) else {
             withState { self.isInferringDepth = false }

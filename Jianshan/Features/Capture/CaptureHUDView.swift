@@ -14,9 +14,9 @@ struct LiveScanMetalContainerView: UIViewRepresentable {
     func updateUIView(_ uiView: LiveScanMetalView, context: Context) {}
 }
 
-/// Minimalist Apple-HIG capture HUD over the single-MTKView live scan renderer (RFC v2.0 §5.1.4-5.1.5):
-/// - Fullscreen YCbCr camera + Stencil blue-veil erasure + Barycentric AA 1px wireframe (zero ARView)
-/// - Non-blocking top baseline progress arc (Review J) + AE/AWB exposure lock toggle (Review R5)
+/// Minimalist Apple-HIG capture HUD over the single-MTKView live scan renderer.
+/// Keeps the viewfinder uncluttered so the live translucent triangle mesh directly guides
+/// covered (teal) vs uncovered (warm amber) areas without noisy text banners.
 public struct CaptureHUDView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var viewModel: CaptureHUDViewModel
@@ -48,24 +48,6 @@ public struct CaptureHUDView: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
 
-                // Show VIO baseline calibration progress bar ONLY after recording begins
-                if viewModel.isRecording && viewModel.baselineProgress < 0.99 {
-                    HStack(spacing: 8) {
-                        ProgressView(value: viewModel.baselineProgress)
-                            .tint(.teal)
-                            .frame(width: 72)
-                        Text("缓慢平移以锁定米制尺度 \(Int(viewModel.baselineProgress * 100))%")
-                            .font(.caption2.weight(.medium))
-                            .monospacedDigit()
-                    }
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .padding(.top, 10)
-                    .transition(.opacity)
-                }
-
                 Spacer()
 
                 if viewModel.detectedTagCount > 0 {
@@ -91,7 +73,7 @@ public struct CaptureHUDView: View {
                 }
 
                 shutterDock
-                    .padding(.bottom, 22)
+                    .padding(.bottom, 26)
             }
         }
         .onAppear { viewModel.start() }
@@ -115,19 +97,8 @@ public struct CaptureHUDView: View {
             Spacer(minLength: 4)
 
             HStack(spacing: 8) {
-                if viewModel.isRecording || viewModel.capturedFrames > 0 {
-                    Circle()
-                        .fill(viewModel.isPlaneCalibrated ? Color.green : Color.yellow)
-                        .frame(width: 8, height: 8)
-                }
                 Text("\(viewModel.capturedFrames) 帧")
                     .monospacedDigit()
-                if viewModel.coverageAreaSqMeters >= 0.1 {
-                    Text("·")
-                        .foregroundStyle(.secondary)
-                    Text(String(format: "%.1f m²", viewModel.coverageAreaSqMeters))
-                        .monospacedDigit()
-                }
                 if showRTKCapsule {
                     Text("·")
                         .foregroundStyle(.secondary)
@@ -137,7 +108,7 @@ public struct CaptureHUDView: View {
             }
             .font(.caption.weight(.semibold))
             .frame(height: 40)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14)
             .background(.ultraThinMaterial, in: Capsule())
 
             Button {
@@ -159,12 +130,12 @@ public struct CaptureHUDView: View {
                     onFinishToStudio(flushed)
                 }
             } label: {
-                Text(viewModel.capturedFrames >= 5 ? "完成" : "需≥5帧(\(viewModel.capturedFrames))")
+                Text("完成")
                     .font(.subheadline.weight(.semibold))
                     .frame(height: 40)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 16)
                     .background(viewModel.capturedFrames >= 5 ? Color.teal : Color.white.opacity(0.18), in: Capsule())
-                    .foregroundStyle(viewModel.capturedFrames >= 5 ? .black : .white.opacity(0.65))
+                    .foregroundStyle(viewModel.capturedFrames >= 5 ? .black : .white.opacity(0.55))
             }
             .disabled(viewModel.capturedFrames < 5)
         }
@@ -172,34 +143,23 @@ public struct CaptureHUDView: View {
     }
 
     private var shutterDock: some View {
-        VStack(spacing: 10) {
-            Button {
-                viewModel.toggleRecording()
-            } label: {
-                ZStack {
+        Button {
+            viewModel.toggleRecording()
+        } label: {
+            ZStack {
+                Circle()
+                    .strokeBorder(.white, lineWidth: 4)
+                    .frame(width: 76, height: 76)
+                if viewModel.isRecording {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.red)
+                        .frame(width: 28, height: 28)
+                } else {
                     Circle()
-                        .strokeBorder(.white, lineWidth: 4)
-                        .frame(width: 76, height: 76)
-                    if viewModel.isRecording {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.red)
-                            .frame(width: 28, height: 28)
-                    } else {
-                        Circle()
-                            .fill(Color.teal)
-                            .frame(width: 60, height: 60)
-                    }
+                        .fill(Color.teal)
+                        .frame(width: 60, height: 60)
                 }
             }
-
-            Text(viewModel.isRecording
-                 ? (viewModel.capturedFrames < 5 ? "采集关键帧 \(viewModel.capturedFrames)/5 · 请缓慢平移建立立体视差" : "扫描中 · 连续三角网自适应细分贴合中")
-                 : "点击开始采集（至少需 5 帧）")
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.85))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(.ultraThinMaterial, in: Capsule())
         }
     }
 }

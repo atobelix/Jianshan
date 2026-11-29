@@ -52,35 +52,51 @@ fragment float4 live_camera_fragment(
 }
 
 // MARK: - Pass 1a & 1b: Single Continuous Adaptive Subdividing Triangle Mesh
+// Vertex layout: float4(x, y, z, coverage) where coverage in [0, 1]:
+//   0.0 = coarse / needs rescan (warm translucent amber tint)
+//   1.0 = tightly fitted & subdivided (crisp theme-teal translucent surface)
 
 struct MeshUniforms {
     float4x4 viewProjection;
 };
 
-struct MeshVertex {
-    float3 position;
+struct MeshVertexOut {
+    float4 position [[position]];
+    float coverage;
 };
 
-vertex float4 live_mesh_vertex(
-    const device MeshVertex* verts [[buffer(0)]],
+vertex MeshVertexOut live_mesh_vertex(
+    const device float4* verts [[buffer(0)]],
     constant MeshUniforms& u [[buffer(1)]],
     uint vid [[vertex_id]]
 ) {
-    return u.viewProjection * float4(verts[vid].position, 1.0);
+    float4 v = verts[vid];
+    MeshVertexOut out;
+    out.position = u.viewProjection * float4(v.xyz, 1.0);
+    out.coverage = clamp(v.w, 0.0, 1.0);
+    return out;
 }
 
-// Subtle translucent teal tint on covered triangles so user sees covered vs uncovered areas clearly
-fragment float4 live_mesh_fill_fragment() {
-    return float4(0.18, 0.86, 0.82, 0.14);
+// Translucent triangle surface guiding user coverage:
+// Uncovered coarse areas glow softly warm so user immediately sees where to rescan;
+// Fitted refined areas turn calm translucent theme-teal hugging the real 3D object.
+fragment float4 live_mesh_fill_fragment(MeshVertexOut in [[stage_in]]) {
+    float c = smoothstep(0.05, 0.85, in.coverage);
+    float4 uncoveredColor = float4(1.00, 0.72, 0.30, 0.16);
+    float4 fittedColor    = float4(0.16, 0.86, 0.82, 0.12);
+    return mix(uncoveredColor, fittedColor, c);
 }
 
-// Crisp theme-teal wireframe edges of the adaptive subdividing triangle mesh
-fragment float4 live_mesh_wireframe_fragment() {
-    return float4(0.28, 0.94, 0.88, 0.85);
+// Crisp triangle wireframe edges transitioning from muted warm-amber to bright theme-teal
+fragment float4 live_mesh_wireframe_fragment(MeshVertexOut in [[stage_in]]) {
+    float c = smoothstep(0.05, 0.85, in.coverage);
+    float4 uncoveredEdge = float4(1.00, 0.78, 0.42, 0.50);
+    float4 fittedEdge    = float4(0.28, 0.96, 0.90, 0.88);
+    return mix(uncoveredEdge, fittedEdge, c);
 }
 
 // MARK: - Pass 2: Camera Frustum Trajectory Lines
 
-fragment float4 live_frustum_fragment() {
-    return float4(0.95, 0.98, 1.0, 0.45);
+fragment float4 live_frustum_fragment(MeshVertexOut in [[stage_in]]) {
+    return float4(0.95, 0.98, 1.0, 0.38);
 }
