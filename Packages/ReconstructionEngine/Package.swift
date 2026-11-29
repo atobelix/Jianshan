@@ -13,7 +13,6 @@ let package = Package(
         .package(path: "../JianshanDomain"),
         .package(path: "../ProjectStorage"),
         .package(path: "../SpatialFusionCore"),
-        .package(path: "../DepthKit"),
         .package(path: "../GeometryCore"),
         .package(path: "../GaussianEngine")
     ],
@@ -24,7 +23,6 @@ let package = Package(
                 "JianshanDomain",
                 "ProjectStorage",
                 "SpatialFusionCore",
-                "DepthKit",
                 "GeometryCore",
                 "GaussianEngine"
             ],

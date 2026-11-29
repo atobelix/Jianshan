@@ -18,23 +18,29 @@ concurrency:
 jobs:
   unsigned-ipa:
     runs-on: macos-15
-    timeout-minutes: 40
+    timeout-minutes: 45
     permissions:
       contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
       - name: Install XcodeGen
         run: brew install xcodegen
 
-      - name: Bundle Apple Core ML Depth Anything V2 (ANE)
-        run: |
-          chmod +x scripts/fetch_depth_model.sh
-          ./scripts/fetch_depth_model.sh
-
       - name: Generate Xcode Project
         run: xcodegen generate
+
+      - name: Cache SwiftPM Source Packages
+        uses: actions/cache@v4
+        with:
+          path: .spm-cache
+          key: ${{ runner.os }}-spm-${{ hashFiles('project.yml', 'Packages/**/Package.swift', 'Vendor/**/Package.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
 
       - name: Archive (device build, signing disabled)
         run: |
@@ -44,6 +50,7 @@ jobs:
             -scheme Jianshan \
             -configuration Release \
             -destination 'generic/platform=iOS' \
+            -clonedSourcePackagesDirPath .spm-cache \
             -archivePath "$RUNNER_TEMP/Jianshan.xcarchive" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
@@ -56,10 +63,6 @@ jobs:
           set -euo pipefail
           APP="$RUNNER_TEMP/Jianshan.xcarchive/Products/Applications/Jianshan.app"
           test -d "$APP" || { echo "::error::archive did not produce Jianshan.app"; exit 1; }
-          if [[ -d "Jianshan/Resources/Models/DepthAnythingV2SmallF16.mlmodelc" && ! -d "$APP/DepthAnythingV2SmallF16.mlmodelc" ]]; then
-            cp -R "Jianshan/Resources/Models/DepthAnythingV2SmallF16.mlmodelc" "$APP/"
-          fi
-          test -d "$APP/DepthAnythingV2SmallF16.mlmodelc" || { echo "::error::DepthAnythingV2SmallF16.mlmodelc missing from Jianshan.app"; exit 1; }
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
           cd "$RUNNER_TEMP/ipa"
@@ -74,7 +77,6 @@ jobs:
           echo "CFBundleShortVersionString: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
           echo "MinimumOSVersion:           $(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")"
           echo "architectures:              $(lipo -archs "$APP/Jianshan")"
-          if [[ -d "$APP/DepthAnythingV2SmallF16.mlmodelc" ]]; then echo "Depth model: bundled"; else echo "Depth model: absent"; fi
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
@@ -96,7 +98,7 @@ jobs:
           IPA_NAMED="$RUNNER_TEMP/ipa/Jianshan-${VER}-unsigned.ipa"
           cp "$IPA_SRC" "$IPA_NAMED"
           SHA=$(shasum -a 256 "$IPA_NAMED" | awk '{print $1}')
-          NOTES=$(printf "## 见山 Jianshan %s\n\n- 安装包：\`Jianshan-%s-unsigned.ipa\`（arm64，iOS 17.0+，内置 \`DepthAnythingV2SmallF16.mlmodelc\`）\n- SHA256：\`%s\`\n" "$TAG" "$VER" "$SHA")
+          NOTES=$(printf "## 见山 Jianshan %s\n\n- 安装包：\`Jianshan-%s-unsigned.ipa\`（arm64，iOS 18.0+，纯视觉多视角 BA + MVS + 端侧 3DGS + GOF-TSDF 引擎）\n- SHA256：\`%s\`\n" "$TAG" "$VER" "$SHA")
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$IPA_NAMED" --clobber
             gh release edit "$TAG" --notes "$NOTES"

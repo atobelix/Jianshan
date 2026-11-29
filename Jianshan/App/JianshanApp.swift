@@ -7,9 +7,7 @@ import ReconstructionEngine
 struct JianshanApp: App {
     @State private var container = DIContainer()
 
-    init() {
-        ObjectCaptureReconstructor.registerBackgroundTask()
-    }
+    init() {}
 
     var body: some Scene {
         WindowGroup {

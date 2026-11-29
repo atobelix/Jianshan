@@ -17,14 +17,13 @@ public struct RTKSettingsSheet: View {
     public var body: some View {
         NavigationStack {
             Form {
-                Section("端侧深度引擎 (Core ML / ANE)") {
+                Section("端侧空间重建引擎 (Metal / MLX)") {
                     HStack {
-                        Text("Depth Anything V2 Small")
+                        Text("纯视觉 BA + MVS + 3DGS")
                         Spacer()
-                        let ready = CoreMLDepthEstimator.compiledModelURL() != nil
-                        Text(ready ? "已就绪 (ANE)" : "未内置（自动使用交叉验证点云）")
+                        Text("已就绪 (iOS 18 Metal)")
                             .font(.caption)
-                            .foregroundStyle(ready ? .teal : .secondary)
+                            .foregroundStyle(.teal)
                     }
                 }
 

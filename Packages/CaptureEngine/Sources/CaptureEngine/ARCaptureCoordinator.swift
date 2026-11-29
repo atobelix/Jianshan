@@ -50,11 +50,10 @@ public struct CaptureTelemetry: Sendable {
     }
 }
 
-/// Refactored AR capture coordinator (RFC v2.0 §5.1, §6.1):
-/// - Drives a SINGLE `LiveScanMetalView` (`MTKView`) with zero `ARView` / zero `ARPlaneAnchor` mesh shards.
-/// - Event-driven ANE depth stream (>5 cm or >5° or keyframe; <0.5 Hz when stationary) feeding
-///   `SpatialFusionCore.TSDFFusionEngine` (4 cm unified progress mesh) + LiDAR fast path when available.
-/// - Records v2 exposure metadata, optional AE/AWB lock, cached Float16 keyframe disparity, and `scale_priors.bin`.
+/// v0.0.4 AR capture coordinator (RFC v3.0):
+/// - Drives a SINGLE `LiveScanMetalView` (`MTKView`) with zero-copy YCbCr camera feed.
+/// - Recording-gated pure-vision Streaming MVS + 7-level multi-resolution Gaussian Surfel preview (`LiveMVSPreviewEngine`).
+/// - Records v2 exposure metadata, optional AE/AWB lock, and `scale_priors.bin`.
 public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked Sendable {
     public let session = ARSession()
     public var onTelemetryUpdate: (@Sendable (CaptureTelemetry) -> Void)?
@@ -225,6 +224,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         }
         session.pause()
         motionManager.stopDeviceMotionUpdates()
+        liveMVS?.stopAndDrain()
 
         guard let project = snapshot.0, let writer = snapshot.1 else { return snapshot.0 }
         let verified = pointTracker.verifiedPoints()

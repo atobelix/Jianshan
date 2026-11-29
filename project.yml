@@ -26,8 +26,6 @@ packages:
     path: Packages/GaussianEngine
   SpatialFusionCore:
     path: Packages/SpatialFusionCore
-  DepthKit:
-    path: Packages/DepthKit
   CaptureEngine:
     path: Packages/CaptureEngine
   ReconstructionEngine:
@@ -92,7 +90,6 @@ targets:
       - package: GeometryCore
       - package: GaussianEngine
       - package: SpatialFusionCore
-      - package: DepthKit
       - package: CaptureEngine
       - package: ReconstructionEngine
       - package: GeodesyEngine
@@ -116,7 +113,6 @@ targets:
       - package: GeometryCore
       - package: GaussianEngine
       - package: SpatialFusionCore
-      - package: DepthKit
       - package: ReconstructionEngine
       - package: RenderingEngine
       - package: GeodesyEngine

@@ -1,6 +1,8 @@
 import Foundation
 
 public enum ElevationExportFormat: String, Codable, Sendable, CaseIterable, Identifiable {
+    case spz
+    case ply3dgs
     case las
     case obj
     case usdz
@@ -11,7 +13,9 @@ public enum ElevationExportFormat: String, Codable, Sendable, CaseIterable, Iden
 
     public var displayName: String {
         switch self {
-        case .las: return "LAS 点云 (.las)"
+        case .spz: return "3DGS 高斯场景 (.spz)"
+        case .ply3dgs: return "3DGS 高斯点云 (.ply)"
+        case .las: return "LAS 测绘点云 (.las)"
         case .obj: return "OBJ 三维网格 (.obj)"
         case .usdz: return "USDZ 模型 (.usdz)"
         case .dxf: return "DXF 等高线 (.dxf)"
@@ -21,6 +25,8 @@ public enum ElevationExportFormat: String, Codable, Sendable, CaseIterable, Iden
 
     public var fileExtension: String {
         switch self {
+        case .spz: return "spz"
+        case .ply3dgs: return "ply"
         case .las: return "las"
         case .obj: return "obj"
         case .usdz: return "usdz"

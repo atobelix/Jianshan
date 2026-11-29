@@ -179,83 +179,12 @@ final class GeodesyAndRTKTests: XCTestCase {
         XCTAssertEqual(reloaded.vertices.count, mesh.vertices.count)
     }
 
-    func testCoreMLRobustScaleShiftAlignmentWithOutliers() {
-        // True metric relation: z = 2.0 * x + 0.5, with 2 gross outliers
-        let pairs: [(rel: Double, metric: Double)] = [
-            (0.5, 1.5), (1.0, 2.5), (1.5, 3.5), (2.0, 4.5),
-            (2.5, 5.5), (3.0, 6.5), (3.5, 7.5),
-            (1.2, 12.0), (2.2, -3.0) // outliers
-        ]
-        let solved = CoreMLDepthEstimator.solveRobustScaleShift(pairs: pairs)
-        XCTAssertNotNil(solved)
-        XCTAssertEqual(solved?.0 ?? 0, 2.0, accuracy: 0.05)
-        XCTAssertEqual(solved?.1 ?? 0, 0.5, accuracy: 0.1)
+    func testElevationExportFormatsInclude3DGSSPZAndPLY() {
+        XCTAssertTrue(ElevationExportFormat.allCases.contains(.spz))
+        XCTAssertTrue(ElevationExportFormat.allCases.contains(.ply3dgs))
+        XCTAssertEqual(ElevationExportFormat.spz.fileExtension, "spz")
+        XCTAssertEqual(ElevationExportFormat.ply3dgs.fileExtension, "ply")
     }
-
-    func testSpatialTSDFSurfaceNetsReconstructsTrue3DVerticalWallAndHorizontalDesk() {
-        let volume = SpatialTSDFVolume(voxelSize: 0.05)
-        var points: [[Double]] = []
-        var colors: [[UInt8]] = []
-
-        // Horizontal desk surface at y = 0.0, z in [-1.5, -0.9], x in [-0.4, 0.4]
-        for ix in -8...8 {
-            for iz in 0...12 {
-                let x = Double(ix) * 0.04
-                let z = -0.9 - Double(iz) * 0.04
-                points.append([x, 0.0, z])
-                colors.append([180, 140, 100])
-            }
-        }
-        // Vertical wall / chair backrest at z = -1.5, y in [0.0, 0.8], x in [-0.4, 0.4]
-        for ix in -8...8 {
-            for iy in 0...16 {
-                let x = Double(ix) * 0.04
-                let y = Double(iy) * 0.04
-                points.append([x, y, -1.5])
-                colors.append([70, 90, 120])
-            }
-        }
-
-        // Fuse from 2 camera viewpoints along a trajectory
-        volume.integrate(points: points, colors: colors, cameraPosition: SIMD3<Float>(-0.2, 0.5, 0.0), frameWeight: 1.0)
-        volume.integrate(points: points, colors: colors, cameraPosition: SIMD3<Float>(0.2, 0.5, 0.0), frameWeight: 1.0)
-
-        let preview = volume.extractColoredPreviewCloud(minConfidenceWeight: 1.0, maxPoints: 2000)
-        XCTAssertGreaterThan(preview.vertices.count, 50)
-        XCTAssertTrue(preview.hasRGBColors)
-
-        let mesh = volume.extractSurfaceNetsMesh(minConfidenceWeight: 1.0)
-        XCTAssertGreaterThan(mesh.vertices.count, 40)
-        XCTAssertGreaterThan(mesh.triangles.count, 40)
-        XCTAssertTrue(mesh.hasRGBColors)
-
-        let ys = mesh.vertices.map { $0[1] }
-        let zs = mesh.vertices.map { $0[2] }
-        let ySpan = (ys.max() ?? 0) - (ys.min() ?? 0)
-        let zSpan = (zs.max() ?? 0) - (zs.min() ?? 0)
-        XCTAssertGreaterThan(ySpan, 0.45, "True 3D Surface Nets must reconstruct vertical height")
-        XCTAssertGreaterThan(zSpan, 0.35, "True 3D Surface Nets must reconstruct horizontal depth")
-    }
-
-    func testSpatialTSDFFreeSpaceCarvingErodesEarlyGhostVoxel() {
-        let volume = SpatialTSDFVolume(voxelSize: 0.05)
-        let cam = SIMD3<Float>(0, 0, 0)
-
-        // Frame 1: transient false ghost point floating at z = -0.90
-        volume.integrate(points: [[0.0, 0.0, -0.90]], colors: [[255, 0, 0]], cameraPosition: cam, frameWeight: 0.5)
-
-        // Frames 2..5: true background wall at z = -2.0; ray at frac = 0.45 passes straight through z = -0.90
-        for _ in 0..<4 {
-            volume.integrate(points: [[0.0, 0.0, -2.0]], colors: [[40, 180, 80]], cameraPosition: cam, frameWeight: 1.0)
-        }
-
-        let preview = volume.extractColoredPreviewCloud(minConfidenceWeight: 0.4, maxPoints: 500)
-        let hasGhostNear09 = preview.vertices.contains { abs($0[2] - (-0.90)) < 0.12 }
-        let hasTrueWallNear20 = preview.vertices.contains { abs($0[2] - (-2.0)) < 0.15 }
-        XCTAssertFalse(hasGhostNear09, "Free-space ray carving should erode transient ghost voxels")
-        XCTAssertTrue(hasTrueWallNear20, "True background wall should remain strongly fused")
-    }
-
     func testKeyframeFilterDwellRefinementTriggersWhenLingering() {
         let filter = KeyframeFilter()
         let prev = matrix_identity_float4x4

@@ -86,7 +86,7 @@ public final class GaussianViewportController: NSObject, MTKViewDelegate {
             do {
                 let points: [SplatPoint] = try await Task.detached(priority: .userInitiated) {
                     let reader = try AutodetectSceneReader(url)
-                    return try reader.readAll()
+                    return try await reader.readAll()
                 }.value
                 try Task.checkCancellation()
 

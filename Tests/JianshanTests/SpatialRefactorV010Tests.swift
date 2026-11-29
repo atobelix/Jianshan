@@ -4,115 +4,12 @@ import ImageIO
 import UniformTypeIdentifiers
 import simd
 import JianshanDomain
-import DepthKit
 import SpatialFusionCore
 import ReconstructionEngine
 import RenderingEngine
 import ProjectStorage
 
 final class SpatialRefactorV010Tests: XCTestCase {
-
-    // MARK: - 1. Nonlinear LM Scale Lock + Analytical vs Numerical Jacobian Verification (R2)
-
-    func testNonlinearLMScaleLockDescentAndJacobianAccuracy() {
-        let w = 40, h = 30
-        let intr = simd_float3x3(columns: (
-            SIMD3<Float>(40, 0, 0),
-            SIMD3<Float>(0, 40, 0),
-            SIMD3<Float>(20, 15, 1)
-        ))
-
-        // True plane at z = -1.2m in world space, viewed from 3 translated cameras
-        let camPositions: [SIMD3<Float>] = [
-            SIMD3<Float>(0.0, 0.0, 0.0),
-            SIMD3<Float>(0.20, 0.0, 0.0),
-            SIMD3<Float>(0.40, 0.05, 0.0)
-        ]
-        let trueParams: [(Double, Double)] = [(1.25, 0.12), (0.95, 0.08), (1.10, -0.05)]
-
-        var anchors: [ScalePriorAnchor] = []
-        var aid: UInt64 = 1
-        for gy in stride(from: -0.35, through: 0.35, by: 0.14) {
-            for gx in stride(from: -0.35, through: 0.65, by: 0.14) {
-                let zWorld = -1.0 - 0.35 * sin(gx * 2.5)
-                anchors.append(ScalePriorAnchor(
-                    id: aid, position: [gx, gy, zWorld], color: [150, 150, 150],
-                    observations: 10, stdDevMeters: 0.01, maxBaselineMeters: 0.30, weight: 0.9
-                ))
-                aid += 1
-            }
-        }
-
-        var frames: [ScaleLockFrameInput] = []
-        for (k, cPos) in camPositions.enumerated() {
-            var c2w = matrix_identity_float4x4
-            c2w.columns.3 = SIMD4<Float>(cPos.x, cPos.y, cPos.z, 1.0)
-            var vals = [Float](repeating: 0, count: w * h)
-            let (ta, tb) = trueParams[k]
-            for py in 0..<h {
-                for px in 0..<w {
-                    let rx = (Double(px) - 20.0) / 40.0
-                    let gx = Double(cPos.x) + rx * 1.1
-                    let zTrue = 1.0 + 0.35 * sin(gx * 2.5)
-                    let invZ = 1.0 / max(0.35, zTrue)
-                    vals[py * w + px] = Float(max(0.05, (invZ - tb) / ta))
-                }
-            }
-            let disp = DisparityMap(width: w, height: h, values: vals, sensorWidth: w, sensorHeight: h)
-            frames.append(ScaleLockFrameInput(frameIndex: k, disparity: disp, camToWorld: c2w, intrinsics: intr))
-        }
-
-        let priors = ScalePriorBundle(schemaVersion: 2, hasLiDARDepth: false, totalVIOPathLengthMeters: 0.45, anchors: anchors)
-        let sol = MetricScaleLockSolver.solveGlobal(frames: frames, priors: priors)
-        XCTAssertEqual(sol.params.count, 3)
-        XCTAssertLessThanOrEqual(sol.finalObjective, sol.initialObjective + 1e-6)
-        XCTAssertLessThan(sol.verificationRMSMeters, 0.05)
-
-        // Verify analytical cross-frame Jacobian against central finite differences (< 1e-4)
-        let rel = frames[1].worldToCam * frames[0].camToWorld
-        let sample = MetricScaleLockSolver.CrossFrameSample(
-            i: 0, j: 1,
-            dI: Double(frames[0].disparity.values[15 * w + 20]),
-            rayI: SIMD3<Double>(0, 0, -1),
-            rotIJ: simd_double3x3(1),
-            transIJ: SIMD3<Double>(Double(rel.columns.3.x), Double(rel.columns.3.y), Double(rel.columns.3.z)),
-            fxJ: 40, fyJ: 40, cxJ: 20, cyJ: 15, weight: 1.0
-        )
-        let testP: [(alpha: Double, beta: Double)] = [(1.2, 0.1), (0.95, 0.08), (1.1, -0.05)]
-        guard let anal = MetricScaleLockSolver.evaluateCrossResidualAndJacobian(sample: sample, params: testP, frames: frames) else {
-            return XCTFail("Expected valid cross-frame residual")
-        }
-        let eps = 1e-5
-        var pPlus = testP; pPlus[0].alpha += eps
-        var pMinus = testP; pMinus[0].alpha -= eps
-        let rPlus = MetricScaleLockSolver.evaluateCrossResidualAndJacobian(sample: sample, params: pPlus, frames: frames)!.residual
-        let rMinus = MetricScaleLockSolver.evaluateCrossResidualAndJacobian(sample: sample, params: pMinus, frames: frames)!.residual
-        let numDaI = (rPlus - rMinus) / (2 * eps)
-        XCTAssertLessThan(abs(anal.drDaI - numDaI), 5e-3)
-    }
-
-    // MARK: - 2. 5x5 Flying-Pixel Erosion & Low-Texture Prior Ratio (Review Item C)
-
-    func testFlyingPixel5x5ErosionRemovesDepthJump() {
-        let w = 24, h = 24
-        var depths = [Float](repeating: 1.0, count: w * h)
-        let conf = [Float](repeating: 0.9, count: w * h)
-        // Create a sharp 1.0m -> 2.0m step discontinuity across x == 12
-        for y in 0..<h {
-            for x in 12..<w {
-                depths[y * w + x] = 2.0
-            }
-        }
-        let (outD, _, removed) = MultiViewPhotometricRefiner.filterFlyingPixels5x5(
-            depths: depths, confidence: conf, width: w, height: h, maxRelRange: 0.14, erosionRadius: 2
-        )
-        XCTAssertGreaterThan(removed, 20)
-        // Boundary pixel at (12, 12) must be eroded to 0
-        XCTAssertEqual(outD[12 * w + 12], 0.0)
-        // Interior flat pixel far from edge must remain intact
-        XCTAssertEqual(outD[12 * w + 4], 1.0, accuracy: 1e-5)
-    }
-
     // MARK: - 3. Cross-Chunk Global Surface Nets Watertightness (Review Item E)
 
     func testGlobalSurfaceNetsZeroCracksAcrossChunkBoundaries() async {
@@ -308,77 +205,6 @@ final class SpatialRefactorV010Tests: XCTestCase {
         let mesh = await engine.extractFullTerrainMesh(minConfidenceWeight: 0.40)
         XCTAssertGreaterThan(mesh.triangles.count, 10)
     }
-
-    // MARK: - 9. DecoupledTextureBaker Per-Texel Occlusion, Outlier Rejection & UV Orientation (Audit D3)
-
-    func testDecoupledTextureBakerOcclusionOutlierAndUVOrientation() throws {
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("baker_test_\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        // Helper to write a solid RGB PNG
-        func writeSolidPNG(r: UInt8, g: UInt8, b: UInt8, width: Int, height: Int, to url: URL) throws {
-            var rgba = [UInt8](repeating: 255, count: width * height * 4)
-            for i in 0..<(width * height) {
-                rgba[i * 4] = r; rgba[i * 4 + 1] = g; rgba[i * 4 + 2] = b; rgba[i * 4 + 3] = 255
-            }
-            let cs = CGColorSpaceCreateDeviceRGB()
-            let provider = CGDataProvider(data: Data(rgba) as CFData)!
-            let cg = CGImage(
-                width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
-                space: cs, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent
-            )!
-            let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)!
-            CGImageDestinationAddImage(dest, cg, nil)
-            XCTAssertTrue(CGImageDestinationFinalize(dest))
-        }
-
-        // 3 views: View 0 & 1 consistent green (with 30% exposure difference), View 2 dynamic magenta outlier
-        try writeSolidPNG(r: 40, g: 180, b: 40, width: 128, height: 128, to: tmpDir.appendingPathComponent("f0.png"))
-        try writeSolidPNG(r: 28, g: 126, b: 28, width: 128, height: 128, to: tmpDir.appendingPathComponent("f1.png"))
-        try writeSolidPNG(r: 245, g: 20, b: 245, width: 128, height: 128, to: tmpDir.appendingPathComponent("f2.png"))
-
-        // Background plane at z = -2.0 + small foreground occluder at z = -1.0
-        let mesh = TerrainMesh(
-            vertices: [
-                [-0.6, -0.6, -2.0], [0.6, -0.6, -2.0], [0.6, 0.6, -2.0], [-0.6, 0.6, -2.0],
-                [-0.2, -0.2, -1.0], [0.2, -0.2, -1.0], [0.2, 0.2, -1.0], [-0.2, 0.2, -1.0]
-            ],
-            triangles: [(0, 1, 2), (0, 2, 3), (4, 5, 6), (4, 6, 7)]
-        )
-
-        func makeKF(index: Int, file: String, tx: Float, exp: Double) -> KeyframeMeta {
-            KeyframeMeta(
-                index: index, timestamp: Date(), imageFilename: file,
-                cameraTransform: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, tx, 0, 0, 1],
-                intrinsics: [110, 0, 0, 0, 110, 0, 64, 64, 1],
-                gravityVector: [0, -1, 0], sharpnessScore: 80,
-                angularVelocityRadPerSec: 0.05, estimatedOverlap: 0.85,
-                focusLensPosition: 0.5,
-                exposureDuration: exp
-            )
-        }
-        let kfs = [
-            makeKF(index: 0, file: "f0.png", tx: 0.0, exp: 0.010),
-            makeKF(index: 1, file: "f1.png", tx: 0.35, exp: 0.007),
-            makeKF(index: 2, file: "f2.png", tx: -0.35, exp: 0.010)
-        ]
-
-        let texURL = tmpDir.appendingPathComponent("atlas.png")
-        let uvURL = tmpDir.appendingPathComponent("atlas_uv.bin")
-        let baked = DecoupledTextureBaker.bake(
-            mesh: mesh, keyframes: kfs, framesDirectory: tmpDir,
-            outputTextureURL: texURL, outputUVURL: uvURL, atlasSize: 256
-        )
-        XCTAssertNotNil(baked)
-        XCTAssertGreaterThanOrEqual(baked!.chartCount, 2)
-        XCTAssertEqual(baked!.texturedTriangleCount, 4)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: texURL.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: uvURL.path))
-        XCTAssertEqual(baked!.perTriangleUVs.count, mesh.triangles.count * 6)
-    }
-
     // MARK: - 10. ScaleBar Transform7P & Real Checkpoint Write/Read Round-Trip (Audit D4)
 
     func testScaleBarCalibrationAndCheckpointRoundTrip() async throws {

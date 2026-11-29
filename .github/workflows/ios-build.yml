@@ -22,7 +22,7 @@ jobs:
 
       - name: Compile Metal Shaders (iphoneos)
         run: |
-          for f in Packages/DepthKit/Sources/DepthKit/*.metal Packages/SpatialFusionCore/Sources/SpatialFusionCore/*.metal Packages/CaptureEngine/Sources/CaptureEngine/*.metal; do
+          for f in Packages/SpatialFusionCore/Sources/SpatialFusionCore/*.metal Packages/CaptureEngine/Sources/CaptureEngine/*.metal; do
             echo "[METAL] Compiling $f"
             xcrun -sdk iphoneos metal -c "$f" -o "$RUNNER_TEMP/$(basename "$f").air"
           done
