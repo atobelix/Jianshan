@@ -34,8 +34,16 @@ for idx, raw in enumerate(nmea_path.read_text(encoding="utf-8").splitlines(), st
         failures.append(f"NMEA line {idx}: checksum mismatch (expected {xor:02X}, got {cs})")
 print(f"[CHECK] NMEA sentences verified: {nmea_count}")
 
+SKIP_ROOT_DIRS = {"reference", "Vendor", ".build", ".git", "DerivedData", "dist", "build"}
+
+
+def should_skip(path: pathlib.Path) -> bool:
+    rel_parts = path.relative_to(root).parts
+    return any(part in SKIP_ROOT_DIRS for part in rel_parts)
+
+
 # 2. JSON validation
-json_files = sorted(root.rglob("*.json"))
+json_files = [jf for jf in sorted(root.rglob("*.json")) if not should_skip(jf)]
 for jf in json_files:
     try:
         json.loads(jf.read_text(encoding="utf-8"))
@@ -51,7 +59,10 @@ FORBIDDEN_PATTERNS = [
     (re.compile(r"fatalError\s*\(\s*\"[^\"]*not implemented", re.I), "Hollow fatalError stub"),
 ]
 
-code_files = sorted(list(root.rglob("*.swift")) + list(root.rglob("*.metal")))
+code_files = [
+    cf for cf in sorted(list(root.rglob("*.swift")) + list(root.rglob("*.metal")))
+    if not should_skip(cf)
+]
 for cf in code_files:
     rel = cf.relative_to(root)
     text = cf.read_text(encoding="utf-8")

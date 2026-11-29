@@ -2,22 +2,28 @@ name: Jianshan
 options:
   bundleIdPrefix: com.jianshan
   deploymentTarget:
-    iOS: "17.0"
-  xcodeVersion: "15.4"
+    iOS: "18.0"
+  xcodeVersion: "16.2"
   createIntermediateGroups: true
   defaultConfig: Debug
 
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "18.0"
     TARGETED_DEVICE_FAMILY: "1"
     ENABLE_USER_SCRIPT_SANDBOXING: "YES"
     SWIFT_STRICT_CONCURRENCY: "targeted"
 
 packages:
+  MetalSplatter:
+    path: Vendor/MetalSplatter
   JianshanDomain:
     path: Packages/JianshanDomain
+  GeometryCore:
+    path: Packages/GeometryCore
+  GaussianEngine:
+    path: Packages/GaussianEngine
   SpatialFusionCore:
     path: Packages/SpatialFusionCore
   DepthKit:
@@ -39,7 +45,7 @@ targets:
   Jianshan:
     type: application
     platform: iOS
-    deploymentTarget: "17.0"
+    deploymentTarget: "18.0"
     sources:
       - path: Jianshan/App
       - path: Jianshan/Features
@@ -50,8 +56,8 @@ targets:
       path: Jianshan/App/Info.plist
       properties:
         CFBundleDisplayName: 见山
-        CFBundleShortVersionString: "0.0.3"
-        CFBundleVersion: "3"
+        CFBundleShortVersionString: "0.0.4"
+        CFBundleVersion: "4"
         LSSupportsOpeningDocumentsInPlace: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -83,6 +89,8 @@ targets:
       properties: {}
     dependencies:
       - package: JianshanDomain
+      - package: GeometryCore
+      - package: GaussianEngine
       - package: SpatialFusionCore
       - package: DepthKit
       - package: CaptureEngine
@@ -91,16 +99,22 @@ targets:
       - package: RenderingEngine
       - package: RTKBridge
       - package: ProjectStorage
+      - package: MetalSplatter
+        product: MetalSplatter
+      - package: MetalSplatter
+        product: SplatIO
 
   JianshanTests:
     type: bundle.unit-test
     platform: iOS
-    deploymentTarget: "17.0"
+    deploymentTarget: "18.0"
     sources:
       - path: Tests/JianshanTests
     dependencies:
       - target: Jianshan
       - package: JianshanDomain
+      - package: GeometryCore
+      - package: GaussianEngine
       - package: SpatialFusionCore
       - package: DepthKit
       - package: ReconstructionEngine
@@ -109,6 +123,10 @@ targets:
       - package: RTKBridge
       - package: ProjectStorage
       - package: CaptureEngine
+      - package: MetalSplatter
+        product: MetalSplatter
+      - package: MetalSplatter
+        product: SplatIO
 
 schemes:
   Jianshan:

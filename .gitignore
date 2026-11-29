@@ -35,3 +35,7 @@ Jianshan/Resources/Models/
 
 # Local build artifacts (downloaded IPA, installers, logs)
 dist/
+
+# Reference open-source repositories (local study only)
+reference/
+

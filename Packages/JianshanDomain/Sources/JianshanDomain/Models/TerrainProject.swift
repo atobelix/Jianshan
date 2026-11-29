@@ -91,12 +91,22 @@ public struct TerrainProject: Identifiable, Codable, Sendable, Equatable {
     public var elevationMin: Double?
     public var elevationMax: Double?
     public var rawCacheBytes: Int64
-    /// Schema version (nil or 1 = legacy v0.0.2, 2 = v0.1.0).
+    /// Schema version (nil or 1 = legacy v0.0.2, 2 = v0.0.3, 3 = v0.0.4 3DGS + MVS).
     public var schemaVersion: Int?
     /// Explicit 4-tier metric scale confidence level.
     public var scaleConfidenceTier: ScaleConfidenceTier?
     /// Verified metric RMS error against VIO/AprilTag/RTK anchors (meters).
     public var scaleVerificationRMSMeters: Double?
+    /// Distinguishes legacy mesh-only projects from v0.0.4 3DGS + GOF-Mesh projects.
+    public var assetKind: SpatialAssetKind?
+    /// Relative path to primary 3DGS asset (e.g. "outputs/scene.spz").
+    public var splatModelRelativePath: String?
+    /// Number of trained Gaussians for UI display & memory estimation.
+    public var splatCount: Int?
+    /// Completed 3DGS training steps (supports incremental "Train More").
+    public var trainingIterationsCompleted: Int?
+    /// True when an interrupted offline reconstruction checkpoint can be resumed.
+    public var hasResumableCheckpoint: Bool?
 
     public init(
         id: UUID = UUID(),
@@ -114,9 +124,14 @@ public struct TerrainProject: Identifiable, Codable, Sendable, Equatable {
         elevationMin: Double? = nil,
         elevationMax: Double? = nil,
         rawCacheBytes: Int64 = 0,
-        schemaVersion: Int? = 2,
+        schemaVersion: Int? = 3,
         scaleConfidenceTier: ScaleConfidenceTier? = nil,
-        scaleVerificationRMSMeters: Double? = nil
+        scaleVerificationRMSMeters: Double? = nil,
+        assetKind: SpatialAssetKind? = nil,
+        splatModelRelativePath: String? = nil,
+        splatCount: Int? = nil,
+        trainingIterationsCompleted: Int? = nil,
+        hasResumableCheckpoint: Bool? = nil
     ) {
         self.id = id
         self.name = name
@@ -139,5 +154,10 @@ public struct TerrainProject: Identifiable, Codable, Sendable, Equatable {
         self.schemaVersion = schemaVersion
         self.scaleConfidenceTier = scaleConfidenceTier
         self.scaleVerificationRMSMeters = scaleVerificationRMSMeters
+        self.assetKind = assetKind
+        self.splatModelRelativePath = splatModelRelativePath
+        self.splatCount = splatCount
+        self.trainingIterationsCompleted = trainingIterationsCompleted
+        self.hasResumableCheckpoint = hasResumableCheckpoint
     }
 }
