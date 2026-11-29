@@ -6,24 +6,28 @@ import CoreVideo
 import ARKit
 import simd
 import os
-import SpatialFusionCore
 
-/// Single-MTKView live scan renderer (RFC v2.0 §5.1.4, Review R7 & I).
-/// Eliminates RealityKit `ARView` from the capture screen:
-/// - Pass 0: Zero-copy `CVMetalTextureCache` YCbCr -> RGB camera feed (zero frame lag).
-/// - Pass 1: Unified 3D progress mesh Depth + Stencil write (`stencil = 1`).
-/// - Pass 2: Fullscreen translucent unscanned blue veil (`stencil == 0` -> erased wherever scanned!).
-/// - Pass 3: Barycentric `fwidth` anti-aliased 1px wireframe (smooth, non-shimmering, confidence-tinted).
-/// - Pass 4: Semi-transparent camera frustum trajectory lines.
+/// Single-MTKView live scan renderer (RFC v3.0 §5.1):
+/// - Pass 0: Zero-copy `CVMetalTextureCache` YCbCr -> RGB camera feed (60fps, zero lag).
+/// - Pass 1 (recording only): Instanced 7-level multi-resolution Gaussian Surfels from Streaming MVS.
+/// - Pass 2 (recording only): Semi-transparent camera frustum trajectory lines.
 public final class LiveScanMetalView: MTKView, MTKViewDelegate {
-    private struct MeshVertexGPU {
+    private struct GPUSurfel {
         var position: SIMD3<Float>
-        var bary: SIMD3<Float>
-        var confidence: Float
+        var sigma: Float
+        var normal: SIMD3<Float>
+        var rgba8: UInt32
     }
 
     private struct CameraUniforms {
         var displayTransform: simd_float3x3
+    }
+
+    private struct SurfelUniforms {
+        var viewProjection: simd_float4x4
+        var cameraPosition: SIMD4<Float>
+        var extentSigmas: Float
+        var minFacingCosine: Float
     }
 
     private struct MeshUniforms {
@@ -33,8 +37,8 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
     private struct RenderState {
         var latestFrame: ARFrame?
         var isScanningActive: Bool = false
-        var meshBuffer: MTLBuffer?
-        var meshVertexCount: Int = 0
+        var surfelBuffer: MTLBuffer?
+        var surfelCount: Int = 0
         var frustumBuffer: MTLBuffer?
         var frustumVertexCount: Int = 0
     }
@@ -44,15 +48,9 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
     private var textureCache: CVMetalTextureCache?
 
     private var cameraPSO: MTLRenderPipelineState?
-    private var depthStencilOnlyPSO: MTLRenderPipelineState?
-    private var veilPSO: MTLRenderPipelineState?
-    private var wireframePSO: MTLRenderPipelineState?
+    private var surfelPSO: MTLRenderPipelineState?
     private var frustumPSO: MTLRenderPipelineState?
-
     private var depthDisabledDSS: MTLDepthStencilState?
-    private var meshWriteStencilDSS: MTLDepthStencilState?
-    private var veilStencilZeroDSS: MTLDepthStencilState?
-    private var wireframeReadDepthDSS: MTLDepthStencilState?
 
     public init(frame: CGRect = .zero) {
         let dev = MTLCreateSystemDefaultDevice()
@@ -90,41 +88,21 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         camDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
         cameraPSO = try? device.makeRenderPipelineState(descriptor: camDesc)
 
-        // Pass 1: Depth + Stencil write (color masked off)
-        let dsDesc = MTLRenderPipelineDescriptor()
-        dsDesc.vertexFunction = lib.makeFunction(name: "live_mesh_vertex")
-        dsDesc.fragmentFunction = lib.makeFunction(name: "live_mesh_depth_only_fragment")
-        dsDesc.colorAttachments[0].pixelFormat = colorPixelFormat
-        dsDesc.colorAttachments[0].writeMask = []
-        dsDesc.depthAttachmentPixelFormat = depthStencilPixelFormat
-        dsDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
-        depthStencilOnlyPSO = try? device.makeRenderPipelineState(descriptor: dsDesc)
+        // Pass 1: Instanced Gaussian Surfels (alpha-blended over camera feed)
+        let surfelDesc = MTLRenderPipelineDescriptor()
+        surfelDesc.vertexFunction = lib.makeFunction(name: "live_surfel_vertex")
+        surfelDesc.fragmentFunction = lib.makeFunction(name: "live_surfel_fragment")
+        surfelDesc.colorAttachments[0].pixelFormat = colorPixelFormat
+        surfelDesc.colorAttachments[0].isBlendingEnabled = true
+        surfelDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        surfelDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        surfelDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        surfelDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        surfelDesc.depthAttachmentPixelFormat = depthStencilPixelFormat
+        surfelDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
+        surfelPSO = try? device.makeRenderPipelineState(descriptor: surfelDesc)
 
-        // Pass 2: Fullscreen blue veil (blended where stencil == 0)
-        let veilDesc = MTLRenderPipelineDescriptor()
-        veilDesc.vertexFunction = lib.makeFunction(name: "live_veil_vertex")
-        veilDesc.fragmentFunction = lib.makeFunction(name: "live_veil_fragment")
-        veilDesc.colorAttachments[0].pixelFormat = colorPixelFormat
-        veilDesc.colorAttachments[0].isBlendingEnabled = true
-        veilDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        veilDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        veilDesc.depthAttachmentPixelFormat = depthStencilPixelFormat
-        veilDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
-        veilPSO = try? device.makeRenderPipelineState(descriptor: veilDesc)
-
-        // Pass 3: Barycentric AA 1px wireframe
-        let wireDesc = MTLRenderPipelineDescriptor()
-        wireDesc.vertexFunction = lib.makeFunction(name: "live_mesh_vertex")
-        wireDesc.fragmentFunction = lib.makeFunction(name: "live_mesh_bary_wireframe_fragment")
-        wireDesc.colorAttachments[0].pixelFormat = colorPixelFormat
-        wireDesc.colorAttachments[0].isBlendingEnabled = true
-        wireDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        wireDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        wireDesc.depthAttachmentPixelFormat = depthStencilPixelFormat
-        wireDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
-        wireframePSO = try? device.makeRenderPipelineState(descriptor: wireDesc)
-
-        // Pass 4: Frustum lines
+        // Pass 2: Frustum lines
         let frustDesc = MTLRenderPipelineDescriptor()
         frustDesc.vertexFunction = lib.makeFunction(name: "live_frustum_vertex")
         frustDesc.fragmentFunction = lib.makeFunction(name: "live_frustum_fragment")
@@ -136,113 +114,57 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         frustDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
         frustumPSO = try? device.makeRenderPipelineState(descriptor: frustDesc)
 
-        // Depth/Stencil states
         let offDss = MTLDepthStencilDescriptor()
         offDss.depthCompareFunction = .always
         offDss.isDepthWriteEnabled = false
         depthDisabledDSS = device.makeDepthStencilState(descriptor: offDss)
-
-        let writeStencil = MTLStencilDescriptor()
-        writeStencil.stencilCompareFunction = .always
-        writeStencil.depthStencilPassOperation = .replace
-        writeStencil.stencilFailureOperation = .keep
-        writeStencil.depthFailureOperation = .keep
-        let meshDss = MTLDepthStencilDescriptor()
-        meshDss.depthCompareFunction = .lessEqual
-        meshDss.isDepthWriteEnabled = true
-        meshDss.frontFaceStencil = writeStencil
-        meshDss.backFaceStencil = writeStencil
-        meshWriteStencilDSS = device.makeDepthStencilState(descriptor: meshDss)
-
-        let equalZero = MTLStencilDescriptor()
-        equalZero.stencilCompareFunction = .equal
-        equalZero.depthStencilPassOperation = .keep
-        let veilDss = MTLDepthStencilDescriptor()
-        veilDss.depthCompareFunction = .always
-        veilDss.isDepthWriteEnabled = false
-        veilDss.frontFaceStencil = equalZero
-        veilDss.backFaceStencil = equalZero
-        veilStencilZeroDSS = device.makeDepthStencilState(descriptor: veilDss)
-
-        let wireDss = MTLDepthStencilDescriptor()
-        wireDss.depthCompareFunction = .lessEqual
-        wireDss.isDepthWriteEnabled = false
-        wireframeReadDepthDSS = device.makeDepthStencilState(descriptor: wireDss)
     }
 
-    /// Updates the current ARFrame (called from ARSession delegate queue).
     public func updateARFrame(_ frame: ARFrame) {
         stateLock.withLock { $0.latestFrame = frame }
     }
 
-    /// Toggles blue veil, 3D mesh wireframe, and frustum rendering (off before recording starts to save GPU/battery).
     public func setScanningActive(_ active: Bool) {
         stateLock.withLock { $0.isScanningActive = active }
     }
 
-    /// Atomically swaps the unified 3D progress mesh GPU buffer from an immutable snapshot.
-    /// When exceeding 45k triangles, prioritizes triangles closest to the current camera (Review B12).
-    public func updateUnifiedMesh(_ snapshot: UnifiedLiveMeshSnapshot) {
+    /// Packs and swaps back-to-front sorted 7-level surfels into a GPU buffer.
+    public func updateSurfels(_ surfels: [CaptureSurfelMap.Surfel], eye: SIMD3<Float>) {
         guard let device else { return }
-        let triCount = snapshot.indices.count / 3
-        guard triCount > 0 else {
+        guard !surfels.isEmpty else {
             stateLock.withLock {
-                $0.meshBuffer = nil
-                $0.meshVertexCount = 0
+                $0.surfelBuffer = nil
+                $0.surfelCount = 0
             }
             return
         }
 
-        let cap = 45_000
-        var selectedTriIndices: [Int]
-        if triCount <= cap {
-            selectedTriIndices = Array(0..<triCount)
-        } else {
-            let camPos: SIMD3<Float> = stateLock.withLock { st in
-                if let f = st.latestFrame {
-                    let c = f.camera.transform.columns.3
-                    return SIMD3<Float>(c.x, c.y, c.z)
-                }
-                return .zero
-            }
-            var scored: [(t: Int, distSq: Float)] = []
-            scored.reserveCapacity(triCount)
-            for t in 0..<triCount {
-                let i0 = Int(snapshot.indices[t * 3])
-                guard i0 < snapshot.positions.count else { continue }
-                let d = snapshot.positions[i0] - camPos
-                scored.append((t, simd_dot(d, d)))
-            }
-            scored.sort { $0.distSq < $1.distSq }
-            selectedTriIndices = scored.prefix(cap).map(\.t)
+        let sorted = surfels.sorted { a, b in
+            let da = a.position - eye
+            let db = b.position - eye
+            return simd_dot(da, da) > simd_dot(db, db)
         }
-
-        var verts: [MeshVertexGPU] = []
-        verts.reserveCapacity(selectedTriIndices.count * 3)
-        let b0 = SIMD3<Float>(1, 0, 0)
-        let b1 = SIMD3<Float>(0, 1, 0)
-        let b2 = SIMD3<Float>(0, 0, 1)
-
-        for t in selectedTriIndices {
-            let i0 = Int(snapshot.indices[t * 3])
-            let i1 = Int(snapshot.indices[t * 3 + 1])
-            let i2 = Int(snapshot.indices[t * 3 + 2])
-            guard i0 < snapshot.positions.count, i1 < snapshot.positions.count, i2 < snapshot.positions.count else { continue }
-            verts.append(MeshVertexGPU(position: snapshot.positions[i0], bary: b0, confidence: snapshot.confidences[i0]))
-            verts.append(MeshVertexGPU(position: snapshot.positions[i1], bary: b1, confidence: snapshot.confidences[i1]))
-            verts.append(MeshVertexGPU(position: snapshot.positions[i2], bary: b2, confidence: snapshot.confidences[i2]))
+        let capped = sorted.prefix(65_000)
+        var packed: [GPUSurfel] = []
+        packed.reserveCapacity(capped.count)
+        for s in capped {
+            let r = UInt32(clamping: Int((s.color.x * 255.0).rounded()))
+            let g = UInt32(clamping: Int((s.color.y * 255.0).rounded()))
+            let b = UInt32(clamping: Int((s.color.z * 255.0).rounded()))
+            let a = UInt32(clamping: Int((s.splatOpacity * 215.0).rounded()))
+            let rgba = r | (g << 8) | (b << 16) | (a << 24)
+            packed.append(GPUSurfel(position: s.position, sigma: s.splatSigma, normal: s.normal, rgba8: rgba))
         }
-        guard !verts.isEmpty,
-              let buf = device.makeBuffer(bytes: verts, length: verts.count * MemoryLayout<MeshVertexGPU>.stride, options: .storageModeShared) else {
+        guard !packed.isEmpty,
+              let buf = device.makeBuffer(bytes: packed, length: packed.count * MemoryLayout<GPUSurfel>.stride, options: .storageModeShared) else {
             return
         }
         stateLock.withLock {
-            $0.meshBuffer = buf
-            $0.meshVertexCount = verts.count
+            $0.surfelBuffer = buf
+            $0.surfelCount = packed.count
         }
     }
 
-    /// Updates the rendered semi-transparent camera frustum trajectory lines.
     public func updateFrustums(_ transforms: [simd_float4x4]) {
         guard let device else { return }
         guard !transforms.isEmpty else {
@@ -323,7 +245,6 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
 
-        // Before recording starts, render ONLY Pass 0 raw 60fps camera preview (zero veil/mesh GPU overhead)
         if !snapshot.isScanningActive {
             enc.endEncoding()
             cmd.present(drawable)
@@ -333,43 +254,30 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
 
         let viewMat = frame.camera.viewMatrix(for: .portrait)
         let projMat = frame.camera.projectionMatrix(for: .portrait, viewportSize: viewSize, zNear: 0.05, zFar: 25.0)
-        var meshU = MeshUniforms(viewProjection: projMat * viewMat)
+        let camCol = frame.camera.transform.columns.3
 
-        // Pass 1: Unified 3D mesh writes Depth + Stencil = 1
-        if let meshBuf = snapshot.meshBuffer, snapshot.meshVertexCount >= 3,
-           let depthStencilOnlyPSO, let meshWriteStencilDSS {
-            enc.setRenderPipelineState(depthStencilOnlyPSO)
-            enc.setDepthStencilState(meshWriteStencilDSS)
-            enc.setStencilReferenceValue(1)
-            enc.setVertexBuffer(meshBuf, offset: 0, index: 0)
-            enc.setVertexBytes(&meshU, length: MemoryLayout<MeshUniforms>.stride, index: 1)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: snapshot.meshVertexCount)
+        // Pass 1: Instanced 7-level Gaussian Surfels
+        if let sBuf = snapshot.surfelBuffer, snapshot.surfelCount > 0,
+           let surfelPSO, let depthDisabledDSS {
+            var surfelU = SurfelUniforms(
+                viewProjection: projMat * viewMat,
+                cameraPosition: SIMD4<Float>(camCol.x, camCol.y, camCol.z, 1.0),
+                extentSigmas: 2.5,
+                minFacingCosine: 0.9
+            )
+            enc.setRenderPipelineState(surfelPSO)
+            enc.setDepthStencilState(depthDisabledDSS)
+            enc.setVertexBuffer(sBuf, offset: 0, index: 0)
+            enc.setVertexBytes(&surfelU, length: MemoryLayout<SurfelUniforms>.stride, index: 1)
+            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: snapshot.surfelCount)
         }
 
-        // Pass 2: Fullscreen unscanned translucent blue veil (only where Stencil == 0)
-        if let veilPSO, let veilStencilZeroDSS {
-            enc.setRenderPipelineState(veilPSO)
-            enc.setDepthStencilState(veilStencilZeroDSS)
-            enc.setStencilReferenceValue(0)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-        }
-
-        // Pass 3: Barycentric AA 1px wireframe on scanned mesh
-        if let meshBuf = snapshot.meshBuffer, snapshot.meshVertexCount >= 3,
-           let wireframePSO, let wireframeReadDepthDSS {
-            enc.setRenderPipelineState(wireframePSO)
-            enc.setDepthStencilState(wireframeReadDepthDSS)
-            enc.setDepthBias(-2.0, slopeScale: -1.0, clamp: 0.0)
-            enc.setVertexBuffer(meshBuf, offset: 0, index: 0)
-            enc.setVertexBytes(&meshU, length: MemoryLayout<MeshUniforms>.stride, index: 1)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: snapshot.meshVertexCount)
-        }
-
-        // Pass 4: Camera frustum trajectory lines
+        // Pass 2: Camera frustum trajectory lines
         if let fBuf = snapshot.frustumBuffer, snapshot.frustumVertexCount >= 2,
-           let frustumPSO, let wireframeReadDepthDSS {
+           let frustumPSO, let depthDisabledDSS {
+            var meshU = MeshUniforms(viewProjection: projMat * viewMat)
             enc.setRenderPipelineState(frustumPSO)
-            enc.setDepthStencilState(wireframeReadDepthDSS)
+            enc.setDepthStencilState(depthDisabledDSS)
             enc.setVertexBuffer(fBuf, offset: 0, index: 0)
             enc.setVertexBytes(&meshU, length: MemoryLayout<MeshUniforms>.stride, index: 1)
             enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: snapshot.frustumVertexCount)

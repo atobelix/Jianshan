@@ -7,8 +7,7 @@ import UIKit
 import simd
 import JianshanDomain
 import GeodesyEngine
-import SpatialFusionCore
-import DepthKit
+import GeometryCore
 
 public struct CaptureTelemetry: Sendable {
     public var capturedFrames: Int
@@ -65,9 +64,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     private let filter = KeyframeFilter()
     private let pointTracker = FeaturePointTracker(minObservations: 3, maxStdDevMeters: 0.06)
     private let tagDetector: any FiducialTargetDetector = VisionAprilTagDetector()
-    private let depthEstimator = OrientedDepthEstimator()
-    private let onlineScale = OnlineScaleTracker(emaAlpha: 0.35)
-    private let liveFusion = TSDFFusionEngine(voxelSize: 0.018, maxChunks: 8192)
+    private var liveMVS: LiveMVSPreviewEngine?
     private let liveCIContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     private let motionManager = CMMotionManager()
     private let impactCapture = UIImpactFeedbackGenerator(style: .light)
@@ -83,7 +80,6 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     private var lastDepthTime: Date = .distantPast
     private var lastCaptureTime: Date = .distantPast
     private var capturedFrustums: [simd_float4x4] = []
-    private var latestCachedDisparity: DisparityMap?
     private var horizontalPlaneHeights: [UUID: Double] = [:]
     private var isRecording = false
     private var isAutoCapture = true
@@ -133,7 +129,6 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             self.lastDepthTime = .distantPast
             self.lastCaptureTime = .distantPast
             self.capturedFrustums.removeAll()
-            self.latestCachedDisparity = nil
             self.horizontalPlaneHeights.removeAll()
             self.isRecording = false
             self.isExposureLocked = false
@@ -149,12 +144,22 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             self.isDetectingTags = false
         }
         pointTracker.reset()
-        Task {
-            await liveFusion.reset()
-            await onlineScale.reset()
+        if liveMVS == nil {
+            liveMVS = LiveMVSPreviewEngine(targetLongSide: 384, maxBacklog: 2) { [weak self] surfels, activeCells in
+                guard let self else { return }
+                let camPos: SIMD3<Float> = self.withState {
+                    self.activeLiveChunks = activeCells
+                    if let m = self.lastDepthTransform {
+                        return SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
+                    }
+                    return .zero
+                }
+                self.liveMetalView?.updateSurfels(surfels, eye: camPos)
+            }
         }
+        liveMVS?.reset()
         Task { @MainActor [weak self] in
-            self?.liveMetalView?.updateUnifiedMesh(UnifiedLiveMeshSnapshot())
+            self?.liveMetalView?.updateSurfels([], eye: .zero)
             self?.liveMetalView?.updateFrustums([])
         }
 
@@ -344,135 +349,46 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         }
 
         let camTransform = frame.camera.transform
-        let intrinsics = frame.camera.intrinsics
-        let orientCode = OrientedDepthEstimator.orientationCode(fromGravity: gravity)
-        let lidarDepthMap = frame.smoothedSceneDepth?.depthMap
-        let anchors = pointTracker.verifiedPoints(maxCount: 400)
-        // Bootstrap raw ARKit points during the first second before 3-frame verified anchors accumulate
-        let rawFallbackPoints: [SIMD3<Float>] = anchors.count < 8 ? Array((frame.rawFeaturePoints?.points ?? []).prefix(200)) : []
+        let kMat = frame.camera.intrinsics
+        let imgW = CVPixelBufferGetWidth(frame.capturedImage)
+        let imgH = CVPixelBufferGetHeight(frame.capturedImage)
+        let rawPoints = Array((frame.rawFeaturePoints?.points ?? []).prefix(250))
 
-        let imgW = Float(CVPixelBufferGetWidth(frame.capturedImage))
-        let imgH = Float(CVPixelBufferGetHeight(frame.capturedImage))
-
-        // Fast GPU downsample directly from CVPixelBuffer -> small CGImage (~5ms, avoids 200ms HEIC encode/decode)
-        let ciCopy: CIImage?
-        if lidarDepthMap == nil {
-            let rawCI = CIImage(cvPixelBuffer: frame.capturedImage)
-            let scale = min(1.0, 640.0 / max(Double(imgW), 1.0))
-            let scaled = scale < 0.99 ? rawCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : rawCI
-            if let cg = liveCIContext.createCGImage(scaled, from: scaled.extent) {
-                ciCopy = CIImage(cgImage: cg)
-            } else {
-                ciCopy = nil
-            }
-        } else {
-            ciCopy = nil
+        // Downscale camera frame to ~480px RGB for Streaming MVS
+        let rawCI = CIImage(cvPixelBuffer: frame.capturedImage)
+        let scale = min(1.0, 480.0 / Double(max(imgW, imgH, 1)))
+        let scaledCI = scale < 0.99 ? rawCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : rawCI
+        guard let cgImg = liveCIContext.createCGImage(scaledCI, from: scaledCI.extent) else {
+            withState { self.isInferringDepth = false }
+            return
         }
-
-        var lidarBufferCopy: (width: Int, height: Int, depths: [Float])?
-        if let dMap = lidarDepthMap {
-            CVPixelBufferLockBaseAddress(dMap, .readOnly)
-            let w = CVPixelBufferGetWidth(dMap), h = CVPixelBufferGetHeight(dMap)
-            let rb = CVPixelBufferGetBytesPerRow(dMap)
-            if let base = CVPixelBufferGetBaseAddress(dMap), w > 4, h > 4 {
-                var vals = [Float](repeating: 0, count: w * h)
-                for y in 0..<h {
-                    let row = base.advanced(by: y * rb).assumingMemoryBound(to: Float.self)
-                    for x in 0..<w { vals[y * w + x] = row[x] }
-                }
-                lidarBufferCopy = (w, h, vals)
-            }
-            CVPixelBufferUnlockBaseAddress(dMap, .readOnly)
+        let w = cgImg.width
+        let h = cgImg.height
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        let ok = CGContext(
+            data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )?.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h)) != nil
+        guard ok else {
+            withState { self.isInferringDepth = false }
+            return
         }
-
-        Task.detached(priority: .utility) { [weak self] in
-            guard let self else { return }
-            defer { self.withState { self.isInferringDepth = false } }
-
-            let fusionInput: FusionDepthInput?
-            if let lidar = lidarBufferCopy {
-                let sx = Float(lidar.width) / max(imgW, 1)
-                let sy = Float(lidar.height) / max(imgH, 1)
-                let conf = [Float](repeating: 0.95, count: lidar.width * lidar.height)
-                fusionInput = FusionDepthInput(
-                    width: lidar.width, height: lidar.height,
-                    depths: lidar.depths, confidence: conf, rgbBytes: [],
-                    camToWorld: camTransform,
-                    fx: intrinsics.columns.0.x * sx, fy: intrinsics.columns.1.y * sy,
-                    cx: intrinsics.columns.2.x * sx, cy: intrinsics.columns.2.y * sy,
-                    isLiDAR: true
-                )
-            } else if let ciCopy, let rawDisp = self.depthEstimator.estimateDisparity(ciImage: ciCopy, orientationCode: orientCode) {
-                // Preserve full ARKit sensor dimensions so cached Float16 disparity aligns 1:1 with camera.intrinsics
-                let disp = DisparityMap(
-                    width: rawDisp.width, height: rawDisp.height, values: rawDisp.values,
-                    sensorWidth: Int(imgW), sensorHeight: Int(imgH)
-                )
-                self.withState { self.latestCachedDisparity = disp }
-                let sx = Float(disp.width) / max(imgW, 1)
-                let sy = Float(disp.height) / max(imgH, 1)
-                let fx = intrinsics.columns.0.x * sx, fy = intrinsics.columns.1.y * sy
-                let cx = intrinsics.columns.2.x * sx, cy = intrinsics.columns.2.y * sy
-                let w2c = camTransform.inverse
-
-                var pairs: [(rel: Double, invZ: Double, weight: Double)] = []
-                for pt in anchors {
-                    let camH = w2c * SIMD4<Float>(pt.position.x, pt.position.y, pt.position.z, 1.0)
-                    let zM = Double(-camH.z)
-                    guard zM > 0.25 && zM < 7.5 else { continue }
-                    let u = camH.x * fx / Float(zM) + cx
-                    let v = -camH.y * fy / Float(zM) + cy
-                    guard u >= 2 && u < Float(disp.width - 2) && v >= 2 && v < Float(disp.height - 2) else { continue }
-                    let d = Double(MetricScaleLockSolver.sampleBilinear(disp, u: u, v: v))
-                    if d.isFinite && d > 1e-4 {
-                        pairs.append((d, 1.0 / zM, Double(min(pt.observations, 12)) / 12.0))
-                    }
-                }
-                if pairs.count < 6 && !rawFallbackPoints.isEmpty {
-                    for p in rawFallbackPoints {
-                        let camH = w2c * SIMD4<Float>(p.x, p.y, p.z, 1.0)
-                        let zM = Double(-camH.z)
-                        guard zM > 0.30 && zM < 5.5 else { continue }
-                        let u = camH.x * fx / Float(zM) + cx
-                        let v = -camH.y * fy / Float(zM) + cy
-                        guard u >= 2 && u < Float(disp.width - 2) && v >= 2 && v < Float(disp.height - 2) else { continue }
-                        let d = Double(MetricScaleLockSolver.sampleBilinear(disp, u: u, v: v))
-                        if d.isFinite && d > 1e-4 {
-                            pairs.append((d, 1.0 / zM, 0.25))
-                        }
-                    }
-                }
-                guard let (alpha, beta) = await self.onlineScale.update(disparityPairs: pairs) else { return }
-                var depths = [Float](repeating: 0, count: disp.width * disp.height)
-                var confs = [Float](repeating: 0.65, count: disp.width * disp.height)
-                for i in 0..<depths.count {
-                    let d = Double(disp.values[i])
-                    guard d.isFinite && d > 1e-4 else { confs[i] = 0; continue }
-                    let invZ = alpha * d + beta
-                    guard invZ > 0.14 && invZ < 4.2 else { confs[i] = 0; continue }
-                    depths[i] = Float(1.0 / invZ)
-                }
-                fusionInput = FusionDepthInput(
-                    width: disp.width, height: disp.height,
-                    depths: depths, confidence: confs, rgbBytes: [],
-                    camToWorld: camTransform,
-                    fx: fx, fy: fy, cx: cx, cy: cy, isLiDAR: false
-                )
-            } else {
-                fusionInput = nil
-            }
-
-            guard let input = fusionInput else { return }
-            // Sample center 30% median depth for too-close warning
-            let cxIdx = (input.height / 2) * input.width + (input.width / 2)
-            let centerZ = cxIdx < input.depths.count && input.depths[cxIdx] > 0.1 ? input.depths[cxIdx] : 1.0
-            self.withState { self.latestCenterDepth = centerZ }
-
-            _ = await self.liveFusion.integrate(input, sampleStride: 2, frameBaseWeight: 1.0, preferGPU: true)
-            let snap = await self.liveFusion.extractIncrementalLiveSnapshot(minConfidenceWeight: 0.35)
-            self.withState { self.activeLiveChunks = snap.activeChunkCount }
-            self.liveMetalView?.updateUnifiedMesh(snap)
+        var rgb = [UInt8](repeating: 0, count: w * h * 3)
+        for i in 0..<(w * h) {
+            rgb[i * 3 + 0] = rgba[i * 4 + 0]
+            rgb[i * 3 + 1] = rgba[i * 4 + 1]
+            rgb[i * 3 + 2] = rgba[i * 4 + 2]
         }
+        let scaledK = PoseConversion.scaledIntrinsics(
+            fx: kMat.columns.0.x, fy: kMat.columns.1.y, cx: kMat.columns.2.x, cy: kMat.columns.2.y,
+            originalWidth: imgW, originalHeight: imgH, scaledWidth: w, scaledHeight: h
+        )
+        liveMVS?.submit(
+            rgb: rgb, width: w, height: h,
+            intrinsics: scaledK, cameraToWorld: camTransform, sparsePoints: rawPoints
+        )
+        withState { self.isInferringDepth = false }
     }
 
     private func detectAprilTags(in frame: ARFrame) {
@@ -522,10 +438,10 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     }
 
     private func captureFrame(_ frame: ARFrame, force: Bool) {
-        let state = withState { () -> (project: TerrainProject, writer: DiskWriterActor, lastTransform: simd_float4x4?, lastTime: Date, angVel: Double, gravity: SIMD3<Float>, cachedDisp: DisparityMap?)? in
+        let state = withState { () -> (project: TerrainProject, writer: DiskWriterActor, lastTransform: simd_float4x4?, lastTime: Date, angVel: Double, gravity: SIMD3<Float>)? in
             guard !self.isProcessingFrame, let project = self.activeProject, let writer = self.writer else { return nil }
             self.isProcessingFrame = true
-            return (project, writer, self.lastCapturedTransform, self.lastCaptureTime, self.latestAngularVelocity, self.latestGravity, self.latestCachedDisparity)
+            return (project, writer, self.lastCapturedTransform, self.lastCaptureTime, self.latestAngularVelocity, self.latestGravity)
         }
         guard let state else { return }
 
@@ -567,7 +483,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         let gravityArray = [state.gravity.x, state.gravity.y, state.gravity.z]
         let exposureDur = frame.camera.exposureDuration
         let exposureOff = frame.camera.exposureOffset
-        let orientCode = OrientedDepthEstimator.orientationCode(fromGravity: state.gravity)
+        let orientCode: Int = abs(state.gravity.x) > abs(state.gravity.y) ? (state.gravity.x > 0 ? 2 : 1) : (state.gravity.y > 0 ? 3 : 0)
         let needsThumb = (state.project.thumbnailRelativePath == nil)
 
         let encoded: (imageData: Data, thumbnailData: Data?)
@@ -578,16 +494,7 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             return
         }
 
-        var depthBytes: Data?
-        if let disp = state.cachedDisp {
-            var d = Data(capacity: 20 + disp.values.count * 2)
-            var hdr: [UInt32] = [0x4A534432, UInt32(disp.width), UInt32(disp.height), UInt32(disp.sensorWidth), UInt32(disp.sensorHeight)]
-            hdr.withUnsafeBytes { d.append(contentsOf: $0) }
-            var halfs = [Float16](repeating: 0, count: disp.values.count)
-            for i in 0..<disp.values.count { halfs[i] = disp.values[i].isFinite ? Float16(disp.values[i]) : 0 }
-            halfs.withUnsafeBytes { d.append(contentsOf: $0) }
-            depthBytes = d
-        }
+        let depthBytes: Data? = nil
 
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }

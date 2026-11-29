@@ -9,14 +9,13 @@ struct CameraVertexOut {
 };
 
 struct CameraUniforms {
-    float3x3 displayTransform; // Maps normalized screen UV [0,1] -> camera image UV [0,1]
+    float3x3 displayTransform;
 };
 
 vertex CameraVertexOut live_camera_vertex(
     uint vid [[vertex_id]],
     constant CameraUniforms& u [[buffer(0)]]
 ) {
-    // Fullscreen triangle covering NDC [-1, 1]
     const float2 pos[3] = {
         float2(-1.0, -1.0),
         float2( 3.0, -1.0),
@@ -52,73 +51,83 @@ fragment float4 live_camera_fragment(
     return float4(clamp(float3(r, g, b), 0.0, 1.0), 1.0);
 }
 
-// MARK: - Pass 1 & Pass 3: Unified 3D Progress Mesh (Depth/Stencil + Barycentric AA Wireframe)
+// MARK: - Pass 1: Instanced 7-Level Multi-Resolution Gaussian Surfels (Streaming MVS)
 
-struct MeshVertexIn {
-    float3 position   [[attribute(0)]];
-    float3 bary       [[attribute(1)]];
-    float  confidence [[attribute(2)]];
+struct GPUSurfel {
+    float3 position;
+    float  sigma;
+    float3 normal;
+    uint   rgba8;
 };
+
+struct SurfelUniforms {
+    float4x4 viewProjection;
+    float4   cameraPosition;
+    float    extentSigmas;
+    float    minFacingCosine;
+};
+
+struct SurfelVertexOut {
+    float4 position [[position]];
+    float2 localSigma;
+    float4 color;
+};
+
+vertex SurfelVertexOut live_surfel_vertex(
+    uint vid [[vertex_id]],
+    uint iid [[instance_id]],
+    const device GPUSurfel* surfels [[buffer(0)]],
+    constant SurfelUniforms& u [[buffer(1)]]
+) {
+    const float2 corners[4] = {
+        float2(-1.0, -1.0),
+        float2( 1.0, -1.0),
+        float2(-1.0,  1.0),
+        float2( 1.0,  1.0)
+    };
+    GPUSurfel s = surfels[iid];
+    float3 viewDir = normalize(u.cameraPosition.xyz - s.position);
+    float3 n = length(s.normal) > 1e-4 ? normalize(s.normal) : viewDir;
+    if (dot(n, viewDir) < 0.0) n = -n;
+
+    // Tilt grazing surfels slightly toward camera so thin surfaces stay legible
+    float facing = dot(n, viewDir);
+    if (facing < u.minFacingCosine) {
+        n = normalize(mix(n, viewDir, (u.minFacingCosine - facing) / max(1.0 - facing, 1e-3)));
+    }
+
+    float3 upRef = abs(n.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 tangent = normalize(cross(upRef, n));
+    float3 bitangent = cross(n, tangent);
+
+    float2 c = corners[vid] * u.extentSigmas;
+    float3 worldPos = s.position + (tangent * c.x + bitangent * c.y) * s.sigma;
+
+    SurfelVertexOut out;
+    out.position = u.viewProjection * float4(worldPos, 1.0);
+    out.localSigma = c;
+    float r = float(s.rgba8 & 0xFFu) / 255.0;
+    float g = float((s.rgba8 >> 8) & 0xFFu) / 255.0;
+    float b = float((s.rgba8 >> 16) & 0xFFu) / 255.0;
+    float a = float((s.rgba8 >> 24) & 0xFFu) / 255.0;
+    out.color = float4(r, g, b, a);
+    return out;
+}
+
+fragment float4 live_surfel_fragment(SurfelVertexOut in [[stage_in]]) {
+    float r2 = dot(in.localSigma, in.localSigma);
+    if (r2 > 9.0) discard_fragment();
+    float weight = exp(-0.5 * r2);
+    float alpha = in.color.a * weight;
+    if (alpha < 0.02) discard_fragment();
+    return float4(in.color.rgb, alpha);
+}
+
+// MARK: - Pass 2: Camera Frustum Trajectory Lines
 
 struct MeshUniforms {
     float4x4 viewProjection;
 };
-
-struct MeshVertexOut {
-    float4 position [[position]];
-    float3 bary;
-    float  confidence;
-};
-
-vertex MeshVertexOut live_mesh_vertex(
-    const device MeshVertexIn* verts [[buffer(0)]],
-    constant MeshUniforms& u [[buffer(1)]],
-    uint vid [[vertex_id]]
-) {
-    MeshVertexIn v = verts[vid];
-    MeshVertexOut out;
-    out.position = u.viewProjection * float4(v.position, 1.0);
-    out.bary = v.bary;
-    out.confidence = v.confidence;
-    return out;
-}
-
-fragment float4 live_mesh_depth_only_fragment(MeshVertexOut in [[stage_in]]) {
-    return float4(0.0);
-}
-
-/// Smooth anti-aliased 1px wireframe via barycentric screen-space derivatives (`fwidth`),
-/// fading smoothly from soft cyan-white (fresh) to crisp pure white (converged).
-fragment float4 live_mesh_bary_wireframe_fragment(MeshVertexOut in [[stage_in]]) {
-    float3 d = fwidth(in.bary);
-    float3 a3 = smoothstep(float3(0.0), d * 1.15, in.bary);
-    float edgeFactor = 1.0 - min(min(a3.x, a3.y), a3.z);
-    if (edgeFactor < 0.03) discard_fragment();
-
-    float t = clamp((in.confidence - 0.5) / 4.0, 0.0, 1.0);
-    float3 freshColor = float3(0.68, 0.88, 1.0);
-    float3 fittedColor = float3(1.0, 1.0, 1.0);
-    float3 col = mix(freshColor, fittedColor, t);
-    float alpha = mix(0.45, 0.78, t) * edgeFactor;
-    return float4(col, alpha);
-}
-
-// MARK: - Pass 2: Fullscreen Unscanned Translucent Blue Veil (drawn where Stencil == 0)
-
-vertex float4 live_veil_vertex(uint vid [[vertex_id]]) {
-    const float2 pos[3] = {
-        float2(-1.0, -1.0),
-        float2( 3.0, -1.0),
-        float2(-1.0,  3.0)
-    };
-    return float4(pos[vid], 0.0, 1.0);
-}
-
-fragment float4 live_veil_fragment() {
-    return float4(0.16, 0.32, 0.78, 0.38);
-}
-
-// MARK: - Pass 4: Camera Frustum Trajectory Lines
 
 struct FrustumVertex {
     float3 position;

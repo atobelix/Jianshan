@@ -1,10 +1,10 @@
-// swift-tools-version: 5.9
+// swift-tools-version: 6.0
 import PackageDescription
 
 let package = Package(
     name: "CaptureEngine",
     platforms: [
-        .iOS(.v17)
+        .iOS(.v18)
     ],
     products: [
         .library(name: "CaptureEngine", targets: ["CaptureEngine"])
@@ -12,8 +12,8 @@ let package = Package(
     dependencies: [
         .package(path: "../JianshanDomain"),
         .package(path: "../GeodesyEngine"),
-        .package(path: "../SpatialFusionCore"),
-        .package(path: "../DepthKit")
+        .package(path: "../GeometryCore"),
+        .package(url: "https://github.com/ml-explore/mlx-swift", "0.30.0"..<"0.31.5")
     ],
     targets: [
         .target(
@@ -21,10 +21,11 @@ let package = Package(
             dependencies: [
                 "JianshanDomain",
                 "GeodesyEngine",
-                "SpatialFusionCore",
-                "DepthKit"
+                "GeometryCore",
+                .product(name: "MLX", package: "mlx-swift")
             ],
             path: "Sources/CaptureEngine"
         )
-    ]
+    ],
+    swiftLanguageModes: [.v5]
 )
