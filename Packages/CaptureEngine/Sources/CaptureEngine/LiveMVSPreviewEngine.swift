@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import simd
 import MLX
 import GeometryCore
@@ -7,10 +8,16 @@ import GeometryCore
 /// Replaces the v0.0.3 monocular relative-depth TSDF preview with geometrically consistent multi-view
 /// stereo depth and foreground carving, running strictly off the ARSession callback thread.
 public final class LiveMVSPreviewEngine: @unchecked Sendable {
+    /// MLX & Slang SIMD-group kernels require Apple7+ GPU (A14 Bionic / iPhone 12 and newer).
+    public static let supportsApple7GPU: Bool = {
+        MTLCreateSystemDefaultDevice()?.supportsFamily(.apple7) ?? false
+    }()
+
     private let queue = DispatchQueue(label: "com.jianshan.live-mvs", qos: .userInitiated)
     private let lock = NSLock()
     private var backlog = 0
     private var stopped = false
+    private var kernelReady: Bool?
     private let maxBacklog: Int
     private let targetLongSide: Int
 
@@ -61,6 +68,11 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
         cameraToWorld: simd_float4x4,
         sparsePoints: [SIMD3<Float>]
     ) {
+        guard Self.supportsApple7GPU,
+              width >= 16, height >= 16,
+              rgb.count == width * height * 3 else {
+            return
+        }
         lock.lock()
         if stopped { lock.unlock(); return }
         let accept = backlog < maxBacklog
@@ -82,6 +94,16 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
             let isStopped = stopped
             lock.unlock()
             if isStopped { return }
+
+            if kernelReady == nil {
+                do {
+                    _ = try SlangCompiledKernel.load(name: "improved_census_transform")
+                    kernelReady = true
+                } catch {
+                    kernelReady = false
+                }
+            }
+            guard kernelReady == true else { return }
 
             let s = max(1, (max(width, height) + targetLongSide - 1) / targetLongSide)
             let image = StreamingMVS.boxDownscale(MLXArray(rgb, [height, width, 3]), factor: s)

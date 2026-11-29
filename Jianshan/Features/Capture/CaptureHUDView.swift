@@ -191,7 +191,7 @@ public struct CaptureHUDView: View {
                 }
             }
 
-            Text(viewModel.isRecording ? "扫描中 · 蓝膜擦除处为已覆盖空间" : "点击开始采集（随时可拍）")
+            Text(viewModel.isRecording ? "扫描中 · 高斯面元覆盖处为已扫描空间" : "点击开始采集（随时可拍）")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.white.opacity(0.85))
                 .padding(.horizontal, 12)

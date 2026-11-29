@@ -34,7 +34,7 @@ final class GeometryCorePhase1Tests: XCTestCase {
                     1, 0, 0, 0,
                     0, 1, 0, 0,
                     0, 0, 1, 0,
-                    Float(i) * 0.05, 0, 0, 1
+                    Float(i) * 0.01, 0, 0, 1
                 ],
                 intrinsics: [1200, 0, 0, 0, 1200, 0, 720, 540, 1],
                 gravityVector: [0, -1, 0],
@@ -86,5 +86,10 @@ final class GeometryCorePhase1Tests: XCTestCase {
         XCTAssertEqual(center.x, -0.75, accuracy: 1e-4)
         XCTAssertEqual(center.y, 1.2, accuracy: 1e-4)
         XCTAssertEqual(center.z, 3.4, accuracy: 1e-4)
+    }
+
+    func testSlangCompiledKernelLoadsImprovedCensusTransformFromBundle() throws {
+        let kernel = try SlangCompiledKernel.load(name: "improved_census_transform")
+        XCTAssertNotNil(kernel)
     }
 }
