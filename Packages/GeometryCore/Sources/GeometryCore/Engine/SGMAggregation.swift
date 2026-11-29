@@ -7,6 +7,7 @@
 // sequential `sgm_aggregate` is the exactly matching reference.
 
 import Foundation
+import Metal
 import MLX
 import MLXFast
 
@@ -16,6 +17,10 @@ public enum SGMAggregation {
 
     private static let simdKernel = SlangCompiledKernel.required("sgm_aggregate_simd")
 
+    /// Automatically selects `.simd` on Apple7+ GPUs (A14+) and `.scalar` on older GPUs (A12/A13).
+    public static let preferredImplementation: Implementation = {
+        (MTLCreateSystemDefaultDevice()?.supportsFamily(.apple7) ?? false) ? .simd : .scalar
+    }()
     /// Kernel implementation. Both give exactly the same result (verified by tests).
     public enum Implementation: Sendable {
         /// One scanline per SIMD group (32 lanes), depth indices distributed across lanes
@@ -46,9 +51,8 @@ public enum SGMAggregation {
     /// - Parameter direction: 0=L→R, 1=R→L, 2=T→B, 3=B→T, 4=TL→BR, 5=BR→TL, 6=TR→BL, 7=BL→TR
     public static func aggregateSinglePath(
         costVolume: MLXArray, direction: Int, penalties: Penalties,
-        implementation: Implementation = .simd
+        implementation: Implementation = SGMAggregation.preferredImplementation
     ) -> MLXArray {
-        precondition(costVolume.shape.count == 3, "costVolume must be [H, W, K]")
         precondition(0 <= direction && direction < 8, "direction must be 0..7")
         let h = costVolume.shape[0]
         let w = costVolume.shape[1]
@@ -84,7 +88,7 @@ public enum SGMAggregation {
     /// 8+ paths.
     public static func aggregate(
         costVolume: MLXArray, penalties: Penalties = Penalties(),
-        implementation: Implementation = .simd
+        implementation: Implementation = SGMAggregation.preferredImplementation
     ) -> MLXArray {
         let paths = (0..<8).map {
             aggregateSinglePath(costVolume: costVolume, direction: $0, penalties: penalties,
