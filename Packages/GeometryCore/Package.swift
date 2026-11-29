@@ -24,6 +24,9 @@ let package = Package(
                 .product(name: "MLXLinalg", package: "mlx-swift")
             ],
             path: "Sources/GeometryCore",
+            resources: [
+                .copy("Resources/Slang")
+            ],
             cSettings: [
                 .define("ACCELERATE_NEW_LAPACK")
             ]
