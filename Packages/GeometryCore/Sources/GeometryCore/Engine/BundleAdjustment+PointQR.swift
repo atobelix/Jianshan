@@ -159,6 +159,7 @@ extension BundleAdjustment {
             let ck = [SIMD3(pdata[o + 12], pdata[o + 14], pdata[o + 16]), SIMD3(pdata[o + 13], pdata[o + 15], pdata[o + 17])]
             let wq = w * q
             let wck = ck.map { w * $0 }
+            let obs = (0..<Int(layout.pointCounts[j])).map { Int(layout.sortedObs[Int(layout.pointStarts[j]) + $0]) }
             func cCols(_ i: Int) -> [SIMD3<Double>] {
                 let b = i * linStride
                 return (0..<6).map { y in

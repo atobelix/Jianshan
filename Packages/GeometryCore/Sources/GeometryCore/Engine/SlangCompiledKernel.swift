@@ -43,6 +43,9 @@ public enum SlangCompiledKernel {
         let metalSource = try loadResource(name: name, extension: "metal", bundle: targetBundle)
         let reflJSON = try loadResource(name: name, extension: "refl.json", bundle: targetBundle)
 
+        let reflection = try parseReflection(reflJSON)
+        let parsed = try parseMetal(metalSource)
+
         // Use reflection to classify each buffer index as input (read-only) or output (readWrite).
         var accessByIndex: [Int: Bool] = [:]
         for p in reflection.parameters {
