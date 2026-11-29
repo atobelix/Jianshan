@@ -605,7 +605,7 @@ public enum CostVolumeMVS {
     /// (`mvs_fusion_consistency`); points are ordered by pixel on the CPU (same order as the CPU
     /// version `fuseWithConsistencyCPU`, the test reference). With `emitPoints` false only
     /// `filteredDepths` is produced (`rgb` is not read and no points are returned).
-    static func fuseWithConsistency(
+    public static func fuseWithConsistency(
         depths: [Int: [Float]], dims: [Int: (w: Int, h: Int)],
         viewmats: [[Float]], intrinsics: [Intrinsics],
         rgb: (Int) -> MLXArray, cameraCenters: [SIMD3<Float>],
