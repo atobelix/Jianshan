@@ -3,10 +3,11 @@ import Metal
 import simd
 import MLX
 import GeometryCore
+import SpatialFusionCore
 
-/// Pure-vision live Streaming MVS + 7-level multi-resolution Surfel preview engine (RFC v3.0 §5.1).
-/// Replaces the v0.0.3 monocular relative-depth TSDF preview with geometrically consistent multi-view
-/// stereo depth and foreground carving, running strictly off the ARSession callback thread.
+/// Pure-vision live Streaming MVS + 7-level multi-resolution Surfel & 3D Triangle Wireframe preview engine.
+/// Supports both Apple7+ (StreamingMVS) and A12/A13 (multi-view point triangulation + TSDF wireframe)
+/// strictly off the ARSession callback thread.
 public final class LiveMVSPreviewEngine: @unchecked Sendable {
     /// MLX & Slang SIMD-group kernels require Apple7+ GPU (A14 Bionic / iPhone 12 and newer).
     public static let supportsApple7GPU: Bool = {
@@ -23,17 +24,22 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
 
     private var engine: StreamingMVS
     private var surfelMap: CaptureSurfelMap
+    private var liveTSDF = TSDFFusionEngine(voxelSize: 0.032, maxChunks: 512)
+    private var lastWireframeAt: Date = .distantPast
     private var engineFrames: [(intrinsics: Intrinsics, viewmat: [Float])] = []
     private let onSurfels: @Sendable ([CaptureSurfelMap.Surfel], Int) -> Void
+    private let onWireframe: @Sendable ([SIMD3<Float>]) -> Void
 
     public init(
         targetLongSide: Int = 384,
         maxBacklog: Int = 2,
-        onSurfels: @escaping @Sendable ([CaptureSurfelMap.Surfel], Int) -> Void
+        onSurfels: @escaping @Sendable ([CaptureSurfelMap.Surfel], Int) -> Void,
+        onWireframe: @escaping @Sendable ([SIMD3<Float>]) -> Void = { _ in }
     ) {
         self.targetLongSide = targetLongSide
         self.maxBacklog = maxBacklog
         self.onSurfels = onSurfels
+        self.onWireframe = onWireframe
         self.engine = StreamingMVS(
             parameters: .init(mvs: .mobile3DRecon(m: 4, confidenceThreshold: 0.15), lookahead: 0, fusionDelay: 0),
             retainsCloud: false
@@ -55,6 +61,8 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
             )
             self.engine.emitsSurfels = true
             self.surfelMap = CaptureSurfelMap(finestCellMeters: 0.008, levelCount: 7, cellsPerPixel: 1.0, minCosine: 0.3, hideWhenRefinedChildren: 4, minPoints: 2)
+            self.liveTSDF = TSDFFusionEngine(voxelSize: 0.032, maxChunks: 512)
+            self.lastWireframeAt = .distantPast
             self.engineFrames.removeAll()
         }
     }
@@ -160,6 +168,41 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
             let snapshot = surfelMap.snapshot()
             let activeCells = surfelMap.cellCounts.reduce(0, +)
             onSurfels(snapshot, activeCells)
+            emitWireframeIfNeeded(from: snapshot)
+        }
+    }
+
+    private func emitWireframeIfNeeded(from surfels: [CaptureSurfelMap.Surfel]) {
+        let now = Date()
+        guard now.timeIntervalSince(lastWireframeAt) >= 0.45, surfels.count >= 16 else { return }
+        lastWireframeAt = now
+        let tsdf = liveTSDF
+        let callback = onWireframe
+        let pts: [[Double]] = surfels.prefix(1800).map { [Double($0.position.x), Double($0.position.y), Double($0.position.z)] }
+        let cols: [[UInt8]] = surfels.prefix(1800).map {
+            [
+                UInt8(clamping: Int(($0.color.x * 255).rounded())),
+                UInt8(clamping: Int(($0.color.y * 255).rounded())),
+                UInt8(clamping: Int(($0.color.z * 255).rounded()))
+            ]
+        }
+        let camPos: SIMD3<Float> = engineFrames.last.map { FrameSubsampler.cameraCenter(viewmat: $0.viewmat) } ?? .zero
+        Task.detached(priority: .utility) {
+            _ = await tsdf.integrate(points: pts, colors: cols, cameraPosition: camPos, frameWeight: 1.0)
+            let mesh = await tsdf.extractFullTerrainMesh(minConfidenceWeight: 0.45)
+            guard !mesh.triangles.isEmpty else { return }
+            var lineVerts: [SIMD3<Float>] = []
+            lineVerts.reserveCapacity(mesh.triangles.count * 6)
+            for (i0, i1, i2) in mesh.triangles {
+                guard i0 < mesh.vertices.count, i1 < mesh.vertices.count, i2 < mesh.vertices.count else { continue }
+                let v0 = SIMD3<Float>(Float(mesh.vertices[i0][0]), Float(mesh.vertices[i0][1]), Float(mesh.vertices[i0][2]))
+                let v1 = SIMD3<Float>(Float(mesh.vertices[i1][0]), Float(mesh.vertices[i1][1]), Float(mesh.vertices[i1][2]))
+                let v2 = SIMD3<Float>(Float(mesh.vertices[i2][0]), Float(mesh.vertices[i2][1]), Float(mesh.vertices[i2][2]))
+                lineVerts.append(v0); lineVerts.append(v1)
+                lineVerts.append(v1); lineVerts.append(v2)
+                lineVerts.append(v2); lineVerts.append(v0)
+            }
+            callback(lineVerts)
         }
     }
 
@@ -222,5 +265,6 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
         let snapshot = surfelMap.snapshot()
         let activeCells = surfelMap.cellCounts.reduce(0, +)
         onSurfels(snapshot, activeCells)
+        emitWireframeIfNeeded(from: snapshot)
     }
 }

@@ -159,13 +159,14 @@ public struct CaptureHUDView: View {
                     onFinishToStudio(flushed)
                 }
             } label: {
-                Text("完成")
+                Text(viewModel.capturedFrames >= 5 ? "完成" : "需≥5帧(\(viewModel.capturedFrames))")
                     .font(.subheadline.weight(.semibold))
                     .frame(height: 40)
                     .padding(.horizontal, 14)
-                    .background(Color.teal, in: Capsule())
-                    .foregroundStyle(.black)
+                    .background(viewModel.capturedFrames >= 5 ? Color.teal : Color.white.opacity(0.18), in: Capsule())
+                    .foregroundStyle(viewModel.capturedFrames >= 5 ? .black : .white.opacity(0.65))
             }
+            .disabled(viewModel.capturedFrames < 5)
         }
         .foregroundStyle(.white)
     }
@@ -191,7 +192,9 @@ public struct CaptureHUDView: View {
                 }
             }
 
-            Text(viewModel.isRecording ? "扫描中 · 高斯面元覆盖处为已扫描空间" : "点击开始采集（随时可拍）")
+            Text(viewModel.isRecording
+                 ? (viewModel.capturedFrames < 5 ? "采集关键帧 \(viewModel.capturedFrames)/5 · 请缓慢多角度移动" : "扫描中 · 青色三角格网与点云为已覆盖立体表面")
+                 : "点击开始采集（至少需 5 帧）")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.white.opacity(0.85))
                 .padding(.horizontal, 12)

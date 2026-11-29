@@ -144,21 +144,29 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         }
         pointTracker.reset()
         if liveMVS == nil {
-            liveMVS = LiveMVSPreviewEngine(targetLongSide: 384, maxBacklog: 2) { [weak self] surfels, activeCells in
-                guard let self else { return }
-                let camPos: SIMD3<Float> = self.withState {
-                    self.activeLiveChunks = activeCells
-                    if let m = self.lastDepthTransform {
-                        return SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
+            liveMVS = LiveMVSPreviewEngine(
+                targetLongSide: 384,
+                maxBacklog: 2,
+                onSurfels: { [weak self] surfels, activeCells in
+                    guard let self else { return }
+                    let camPos: SIMD3<Float> = self.withState {
+                        self.activeLiveChunks = activeCells
+                        if let m = self.lastDepthTransform {
+                            return SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
+                        }
+                        return .zero
                     }
-                    return .zero
+                    self.liveMetalView?.updateSurfels(surfels, eye: camPos)
+                },
+                onWireframe: { [weak self] edgeVertices in
+                    self?.liveMetalView?.updateWireframeEdges(edgeVertices)
                 }
-                self.liveMetalView?.updateSurfels(surfels, eye: camPos)
-            }
+            )
         }
         liveMVS?.reset()
         Task { @MainActor [weak self] in
             self?.liveMetalView?.updateSurfels([], eye: .zero)
+            self?.liveMetalView?.updateWireframeEdges([])
             self?.liveMetalView?.updateFrustums([])
         }
 
@@ -252,7 +260,12 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     }
 
     public func setRecording(_ enabled: Bool) {
-        withState { self.isRecording = enabled }
+        withState {
+            self.isRecording = enabled
+            if enabled && self.lastCapturedTransform == nil {
+                self.pendingManualShot = true
+            }
+        }
         liveMetalView?.setScanningActive(enabled)
     }
 

@@ -116,11 +116,36 @@ vertex SurfelVertexOut live_surfel_vertex(
 
 fragment float4 live_surfel_fragment(SurfelVertexOut in [[stage_in]]) {
     float r2 = dot(in.localSigma, in.localSigma);
-    if (r2 > 9.0) discard_fragment();
-    float weight = exp(-0.5 * r2);
-    float alpha = in.color.a * weight;
-    if (alpha < 0.02) discard_fragment();
-    return float4(in.color.rgb, alpha);
+    if (r2 > 1.0) discard_fragment();
+    float edge = smoothstep(1.0, 0.45, r2);
+    float alpha = in.color.a * edge;
+    if (alpha < 0.05) discard_fragment();
+    // Crisp theme-teal micro-dots blended slightly with real surface hue
+    float3 themeTeal = float3(0.28, 0.92, 0.86);
+    float3 col = mix(themeTeal, in.color.rgb, 0.25);
+    return float4(col, alpha);
+}
+
+// MARK: - Pass 1b: Crisp 3D Triangle Wireframe Mesh
+
+struct WireframeUniforms {
+    float4x4 viewProjection;
+};
+
+struct WireframeVertex {
+    float3 position;
+};
+
+vertex float4 live_wireframe_vertex(
+    const device WireframeVertex* verts [[buffer(0)]],
+    constant WireframeUniforms& u [[buffer(1)]],
+    uint vid [[vertex_id]]
+) {
+    return u.viewProjection * float4(verts[vid].position, 1.0);
+}
+
+fragment float4 live_wireframe_fragment() {
+    return float4(0.28, 0.92, 0.86, 0.78);
 }
 
 // MARK: - Pass 2: Camera Frustum Trajectory Lines

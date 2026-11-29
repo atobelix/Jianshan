@@ -13,10 +13,10 @@ public struct KeyframeFilterConfiguration: Sendable {
     public var voxelLeafSizeMeters: Float
 
     public init(
-        minTranslationMeters: Float = 0.18,
-        minRotationDegrees: Float = 10.0,
-        dwellRefinementSeconds: TimeInterval = 1.25,
-        minLaplacianVariance: Double = 38.0,
+        minTranslationMeters: Float = 0.12,
+        minRotationDegrees: Float = 7.0,
+        dwellRefinementSeconds: TimeInterval = 0.80,
+        minLaplacianVariance: Double = 14.0,
         maxAngularVelocityRadPerSec: Double = 1.8,
         voxelLeafSizeMeters: Float = 0.06
     ) {
@@ -55,7 +55,7 @@ public struct KeyframeFilter: Sendable {
         angularVelocityRadPerSec: Double,
         ambientIntensityLux: Double? = nil
     ) -> KeyframeEvaluation {
-        if let lux = ambientIntensityLux, lux < 150.0 {
+        if let lux = ambientIntensityLux, lux < 40.0 {
             return KeyframeEvaluation(
                 shouldCapture: false,
                 translationDelta: 0,

@@ -39,6 +39,8 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         var isScanningActive: Bool = false
         var surfelBuffer: MTLBuffer?
         var surfelCount: Int = 0
+        var wireframeBuffer: MTLBuffer?
+        var wireframeVertexCount: Int = 0
         var frustumBuffer: MTLBuffer?
         var frustumVertexCount: Int = 0
     }
@@ -49,6 +51,7 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
 
     private var cameraPSO: MTLRenderPipelineState?
     private var surfelPSO: MTLRenderPipelineState?
+    private var wireframePSO: MTLRenderPipelineState?
     private var frustumPSO: MTLRenderPipelineState?
     private var depthDisabledDSS: MTLDepthStencilState?
 
@@ -102,6 +105,18 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         surfelDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
         surfelPSO = try? device.makeRenderPipelineState(descriptor: surfelDesc)
 
+        // Pass 1b: Crisp 3D Triangle Wireframe Mesh
+        let wireDesc = MTLRenderPipelineDescriptor()
+        wireDesc.vertexFunction = lib.makeFunction(name: "live_wireframe_vertex")
+        wireDesc.fragmentFunction = lib.makeFunction(name: "live_wireframe_fragment")
+        wireDesc.colorAttachments[0].pixelFormat = colorPixelFormat
+        wireDesc.colorAttachments[0].isBlendingEnabled = true
+        wireDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        wireDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        wireDesc.depthAttachmentPixelFormat = depthStencilPixelFormat
+        wireDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
+        wireframePSO = try? device.makeRenderPipelineState(descriptor: wireDesc)
+
         // Pass 2: Frustum lines
         let frustDesc = MTLRenderPipelineDescriptor()
         frustDesc.vertexFunction = lib.makeFunction(name: "live_frustum_vertex")
@@ -153,7 +168,8 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
             let b = UInt32(clamping: Int((s.color.z * 255.0).rounded()))
             let a = UInt32(clamping: Int((s.splatOpacity * 215.0).rounded()))
             let rgba = r | (g << 8) | (b << 16) | (a << 24)
-            packed.append(GPUSurfel(position: s.position, sigma: s.splatSigma, normal: s.normal, rgba8: rgba))
+            let crispSigma = min(0.008, max(0.003, s.splatSigma * 0.45))
+            packed.append(GPUSurfel(position: s.position, sigma: crispSigma, normal: s.normal, rgba8: rgba))
         }
         guard !packed.isEmpty,
               let buf = device.makeBuffer(bytes: packed, length: packed.count * MemoryLayout<GPUSurfel>.stride, options: .storageModeShared) else {
@@ -162,6 +178,25 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         stateLock.withLock {
             $0.surfelBuffer = buf
             $0.surfelCount = packed.count
+        }
+    }
+
+    public func updateWireframeEdges(_ vertices: [SIMD3<Float>]) {
+        guard let device else { return }
+        guard vertices.count >= 2 else {
+            stateLock.withLock {
+                $0.wireframeBuffer = nil
+                $0.wireframeVertexCount = 0
+            }
+            return
+        }
+        let capped = Array(vertices.prefix(120_000))
+        guard let buf = device.makeBuffer(bytes: capped, length: capped.count * MemoryLayout<SIMD3<Float>>.stride, options: .storageModeShared) else {
+            return
+        }
+        stateLock.withLock {
+            $0.wireframeBuffer = buf
+            $0.wireframeVertexCount = capped.count
         }
     }
 
@@ -256,13 +291,13 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         let projMat = frame.camera.projectionMatrix(for: .portrait, viewportSize: viewSize, zNear: 0.05, zFar: 25.0)
         let camCol = frame.camera.transform.columns.3
 
-        // Pass 1: Instanced 7-level Gaussian Surfels
+        // Pass 1a: Crisp theme-colored surface micro-dots
         if let sBuf = snapshot.surfelBuffer, snapshot.surfelCount > 0,
            let surfelPSO, let depthDisabledDSS {
             var surfelU = SurfelUniforms(
                 viewProjection: projMat * viewMat,
                 cameraPosition: SIMD4<Float>(camCol.x, camCol.y, camCol.z, 1.0),
-                extentSigmas: 2.5,
+                extentSigmas: 1.0,
                 minFacingCosine: 0.9
             )
             enc.setRenderPipelineState(surfelPSO)
@@ -270,6 +305,17 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
             enc.setVertexBuffer(sBuf, offset: 0, index: 0)
             enc.setVertexBytes(&surfelU, length: MemoryLayout<SurfelUniforms>.stride, index: 1)
             enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: snapshot.surfelCount)
+        }
+
+        // Pass 1b: Crisp 3D triangle wireframe mesh
+        if let wBuf = snapshot.wireframeBuffer, snapshot.wireframeVertexCount >= 2,
+           let wireframePSO, let depthDisabledDSS {
+            var wireU = MeshUniforms(viewProjection: projMat * viewMat)
+            enc.setRenderPipelineState(wireframePSO)
+            enc.setDepthStencilState(depthDisabledDSS)
+            enc.setVertexBuffer(wBuf, offset: 0, index: 0)
+            enc.setVertexBytes(&wireU, length: MemoryLayout<MeshUniforms>.stride, index: 1)
+            enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: snapshot.wireframeVertexCount)
         }
 
         // Pass 2: Camera frustum trajectory lines
