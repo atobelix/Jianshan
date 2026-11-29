@@ -94,7 +94,7 @@ public actor SpatialReconstructionPipeline: TerrainReconstructor {
         let configHash = "\(quality.rawValue)_\(memoryTier.rawValue)_\(trainingConfig.targetIterations)"
 
         var checkpoint = loadCheckpoint(at: checkpointURL, expectedConfigHash: configHash)
-            ?? ReconstructionCheckpoint(
+            ?? JianshanDomain.ReconstructionCheckpoint(
                 projectID: UUID(),
                 configHash: configHash,
                 completedStage: .notStarted,
@@ -253,9 +253,9 @@ public actor SpatialReconstructionPipeline: TerrainReconstructor {
         }
     }
 
-    private func loadCheckpoint(at url: URL, expectedConfigHash: String) -> ReconstructionCheckpoint? {
+    private func loadCheckpoint(at url: URL, expectedConfigHash: String) -> JianshanDomain.ReconstructionCheckpoint? {
         guard let data = try? Data(contentsOf: url),
-              let ckpt = try? JSONDecoder().decode(ReconstructionCheckpoint.self, from: data),
+              let ckpt = try? JSONDecoder().decode(JianshanDomain.ReconstructionCheckpoint.self, from: data),
               ckpt.schemaVersion == 3,
               ckpt.configHash == expectedConfigHash else {
             return nil
@@ -263,7 +263,7 @@ public actor SpatialReconstructionPipeline: TerrainReconstructor {
         return ckpt
     }
 
-    private func saveCheckpoint(_ checkpoint: ReconstructionCheckpoint, to url: URL) {
+    private func saveCheckpoint(_ checkpoint: JianshanDomain.ReconstructionCheckpoint, to url: URL) {
         var copy = checkpoint
         copy.lastSavedAt = Date()
         if let data = try? JSONEncoder().encode(copy) {
