@@ -7,7 +7,7 @@ import UIKit
 import simd
 import JianshanDomain
 import GeodesyEngine
-import GeometryCore
+import SpatialFusionCore
 
 public struct CaptureTelemetry: Sendable {
     public var capturedFrames: Int
@@ -144,29 +144,17 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         }
         pointTracker.reset()
         if liveMVS == nil {
-            liveMVS = LiveMVSPreviewEngine(
-                targetLongSide: 384,
-                maxBacklog: 2,
-                onSurfels: { [weak self] surfels, activeCells in
-                    guard let self else { return }
-                    let camPos: SIMD3<Float> = self.withState {
-                        self.activeLiveChunks = activeCells
-                        if let m = self.lastDepthTransform {
-                            return SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
-                        }
-                        return .zero
-                    }
-                    self.liveMetalView?.updateSurfels(surfels, eye: camPos)
-                },
-                onWireframe: { [weak self] edgeVertices in
-                    self?.liveMetalView?.updateWireframeEdges(edgeVertices)
+            liveMVS = LiveMVSPreviewEngine(maxBacklog: 2) { [weak self] meshData in
+                guard let self else { return }
+                self.withState {
+                    self.activeLiveChunks = meshData.activeLeafCount
                 }
-            )
+                self.liveMetalView?.updateAdaptiveMesh(meshData)
+            }
         }
         liveMVS?.reset()
         Task { @MainActor [weak self] in
-            self?.liveMetalView?.updateSurfels([], eye: .zero)
-            self?.liveMetalView?.updateWireframeEdges([])
+            self?.liveMetalView?.updateAdaptiveMesh(nil)
             self?.liveMetalView?.updateFrustums([])
         }
 
@@ -365,11 +353,10 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         let kMat = frame.camera.intrinsics
         let imgW = CVPixelBufferGetWidth(frame.capturedImage)
         let imgH = CVPixelBufferGetHeight(frame.capturedImage)
-        let rawPoints = Array((frame.rawFeaturePoints?.points ?? []).prefix(250))
 
-        // Downscale camera frame to ~480px RGB for Streaming MVS
+        // Downscale camera frame to ~192px long side for fast Pure-Metal MVS (A12+)
         let rawCI = CIImage(cvPixelBuffer: frame.capturedImage)
-        let scale = min(1.0, 480.0 / Double(max(imgW, imgH, 1)))
+        let scale = min(1.0, 192.0 / Double(max(imgW, imgH, 1)))
         let scaledCI = scale < 0.99 ? rawCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : rawCI
         guard let cgImg = liveCIContext.createCGImage(scaledCI, from: scaledCI.extent) else {
             withState { self.isInferringDepth = false }
@@ -387,19 +374,25 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             withState { self.isInferringDepth = false }
             return
         }
-        var rgb = [UInt8](repeating: 0, count: w * h * 3)
+        var luma = [UInt8](repeating: 0, count: w * h)
         for i in 0..<(w * h) {
-            rgb[i * 3 + 0] = rgba[i * 4 + 0]
-            rgb[i * 3 + 1] = rgba[i * 4 + 1]
-            rgb[i * 3 + 2] = rgba[i * 4 + 2]
+            let r = Int(rgba[i * 4 + 0])
+            let g = Int(rgba[i * 4 + 1])
+            let b = Int(rgba[i * 4 + 2])
+            luma[i] = UInt8(clamping: (77 * r + 150 * g + 29 * b) >> 8)
         }
-        let scaledK = PoseConversion.scaledIntrinsics(
-            fx: kMat.columns.0.x, fy: kMat.columns.1.y, cx: kMat.columns.2.x, cy: kMat.columns.2.y,
-            originalWidth: imgW, originalHeight: imgH, scaledWidth: w, scaledHeight: h
-        )
+        let sx = Float(w) / Float(max(imgW, 1))
+        let sy = Float(h) / Float(max(imgH, 1))
         liveMVS?.submit(
-            rgb: rgb, width: w, height: h,
-            intrinsics: scaledK, cameraToWorld: camTransform, sparsePoints: rawPoints
+            rgba: rgba,
+            luma: luma,
+            width: w,
+            height: h,
+            fx: kMat.columns.0.x * sx,
+            fy: kMat.columns.1.y * sy,
+            cx: kMat.columns.2.x * sx,
+            cy: kMat.columns.2.y * sy,
+            cameraToWorld: camTransform
         )
         withState { self.isInferringDepth = false }
     }

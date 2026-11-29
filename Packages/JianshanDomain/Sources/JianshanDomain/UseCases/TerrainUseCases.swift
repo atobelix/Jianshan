@@ -75,7 +75,7 @@ public struct ReconstructTerrainUseCase: Sendable {
         let bundleURL = await projectStore.projectBundleURL(for: project)
         let outputURL = bundleURL
             .appendingPathComponent("reconstruction", isDirectory: true)
-            .appendingPathComponent("model_raw.usdz")
+            .appendingPathComponent("model_raw.obj")
         return reconstructor.reconstruct(
             inputFramesDirectory: framesURL,
             outputModelURL: outputURL,

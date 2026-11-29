@@ -1,4 +1,6 @@
 import Foundation
+import CoreGraphics
+import ImageIO
 import Metal
 import simd
 import JianshanDomain
@@ -10,22 +12,19 @@ import GaussianEngine
 import UIKit
 #endif
 
-/// v0.0.4 Spatial Reconstruction Pipeline (RFC v3.0 Appendix C.5):
-/// Stage 1: Physical motion-blur frame filtering (`JianshanGeometryPreprocessor`)
-/// Stage 2: GPU ORB + ARKit Square-Root Bundle Adjustment
-/// Stage 3: CostVolume Multi-View Stereo (Plane-Sweep + 8-path SIMD SGM)
-/// Stage 4: On-device 3DGS Training (`JianshanGaussianPipeline`) -> SPZ + PLY
-/// Stage 5: GOF (T=0.5) Surface Depth -> Sparse TSDF -> Marching Cubes OBJ Mesh
-///
-/// Includes resumable `ReconstructionCheckpoint` persistence and foreground/background suspension guard.
+/// Universal v0.0.4 Spatial Reconstruction Pipeline:
+/// Runs ONE unified Pure-Metal Multi-View Stereo + High-Res 3D Volumetric TSDF + Surface Nets
+/// mesh pipeline across ALL iPhones (Apple5/A12 XS Max through Apple9/A18) with zero sparse fallback,
+/// and additionally trains on-device 3DGS (.spz) on Apple7+ (iPhone 12+) devices when quality != .preview.
 public actor SpatialReconstructionPipeline: TerrainReconstructor {
 
     public nonisolated var engineName: String {
-        "见山 v0.0.4 纯视觉多视角 BA + MVS + 3DGS 端侧重建引擎"
+        "见山 v0.0.4 通用纯金属多视角 MVS + 3D 立体网格 / 3DGS 重建引擎"
     }
 
     private let preprocessor = JianshanGeometryPreprocessor()
     private let gaussianPipeline = JianshanGaussianPipeline()
+    private let pureMetalMVS = PureMetalMVSEngine()
     private var isCancelled = false
     private var backgroundSuspended = false
 
@@ -85,306 +84,229 @@ public actor SpatialReconstructionPipeline: TerrainReconstructor {
         defer { NotificationCenter.default.removeObserver(resignObserver) }
         #endif
 
-        let projectBundleDir = outputModelURL.deletingLastPathComponent()
+        // Resolve true project bundle directory regardless of whether outputModelURL sits in reconstruction/ or outputs/
+        let parentDir = outputModelURL.deletingLastPathComponent()
+        let projectBundleDir = (parentDir.lastPathComponent == "reconstruction" || parentDir.lastPathComponent == "outputs")
+            ? parentDir.deletingLastPathComponent()
+            : parentDir
         let reconDir = projectBundleDir.appendingPathComponent("reconstruction", isDirectory: true)
         let outputsDir = projectBundleDir.appendingPathComponent("outputs", isDirectory: true)
         try FileManager.default.createDirectory(at: reconDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: outputsDir, withIntermediateDirectories: true)
 
-        let checkpointURL = reconDir.appendingPathComponent("checkpoint.json")
-        let memoryTier = DeviceMemoryTier.detectCurrent()
-        let trainingConfig = GaussianTrainingConfiguration(quality: quality, memoryTier: memoryTier)
-        let configHash = "\(quality.rawValue)_\(memoryTier.rawValue)_\(trainingConfig.targetIterations)"
-
-        var checkpoint = loadCheckpoint(at: checkpointURL, expectedConfigHash: configHash)
-            ?? JianshanDomain.ReconstructionCheckpoint(
-                projectID: UUID(),
-                configHash: configHash,
-                completedStage: .notStarted,
-                trainingTargetSteps: trainingConfig.targetIterations
-            )
-
         continuation.yield(ReconstructionProgress(
-            fractionCompleted: 0.02,
+            fractionCompleted: 0.03,
             stage: .preparing,
-            message: checkpoint.completedStage > .notStarted
-                ? "检测到断点检查点，正在从 Stage \(checkpoint.completedStage.rawValue) 续算..."
-                : "正在初始化 v0.0.4 多视角 3DGS 重建管线..."
+            message: "正在加载关键帧并准备纯金属多视角立体重建..."
         ))
 
         let allFrames = try loadAllKeyframes(from: inputFramesDirectory)
-
-        // Pre-Apple7 GPUs (A12/A13, e.g. iPhone XS Max) do not support MLX / Slang SIMD-group kernels.
-        // Fall back cleanly to true 3D volumetric SpatialFusionCore TSDF + Surface Nets (not 2.5D terrain).
-        let supportsApple7GPU = MTLCreateSystemDefaultDevice()?.supportsFamily(.apple7) ?? false
-        if !supportsApple7GPU {
-            try await runVolumetricTSDFFallback(
-                projectBundleDir: projectBundleDir,
-                frames: allFrames,
-                outputModelURL: outputModelURL,
-                quality: quality,
-                continuation: continuation
-            )
-            return
+        guard allFrames.count >= 5 else {
+            throw ReconstructionError.insufficientFrames(minimumRequired: 5)
         }
 
-        // Stage 1: Frame Quality Filtering
-        let stage1File = reconDir.appendingPathComponent("stage1_filtered.json")
-        let keptIndices: [Int]
-        if checkpoint.completedStage >= .stage1FrameFilterDone,
-           let cached = try? JSONDecoder().decode([Int].self, from: Data(contentsOf: stage1File)),
-           cached.count >= 5 {
-            keptIndices = cached
-        } else {
-            try checkNotCancelledOrSuspended()
-            continuation.yield(ReconstructionProgress(
-                fractionCompleted: 0.06,
-                stage: .filteringOutliers,
-                message: "Stage 1/5：正在基于物理运动模糊清洗关键帧..."
-            ))
-            keptIndices = try await preprocessor.runFrameFilter(
-                captureDir: inputFramesDirectory,
-                parameters: FrameQualityParameters()
-            )
-            try JSONEncoder().encode(keptIndices).write(to: stage1File, options: .atomic)
-            checkpoint.completedStage = .stage1FrameFilterDone
-            checkpoint.stage1FilteredFile = stage1File.lastPathComponent
-            saveCheckpoint(checkpoint, to: checkpointURL)
-        }
-
-        // Stage 2: GPU ORB + ARKit Square-Root Bundle Adjustment
-        struct PersistedBA: Codable {
-            let poses: [[Float]]
-            let landmarks: [[Float]]
-            let rmsePx: Float
-        }
-        let stage2File = reconDir.appendingPathComponent("stage2_refined_poses.json")
-        let refinedPoses: [simd_float4x4]
-        let landmarks: [SIMD3<Float>]
-        if checkpoint.completedStage >= .stage2BundleAdjustmentDone,
-           let cached = try? JSONDecoder().decode(PersistedBA.self, from: Data(contentsOf: stage2File)),
-           cached.poses.count == keptIndices.count {
-            refinedPoses = cached.poses.map(matrixFromFlat16)
-            landmarks = cached.landmarks.map { SIMD3<Float>($0[0], $0[1], $0[2]) }
-        } else {
-            try checkNotCancelledOrSuspended()
-            let baOut = try await preprocessor.runBundleAdjustment(
-                captureDir: inputFramesDirectory,
-                frameIndices: keptIndices
-            ) { frac, msg in
-                continuation.yield(ReconstructionProgress(
-                    fractionCompleted: 0.12 + 0.16 * frac,
-                    stage: .matchingFeatures,
-                    message: "Stage 2/5：\(msg)"
-                ))
-            }
-            refinedPoses = baOut.poses
-            landmarks = baOut.landmarks
-            let persisted = PersistedBA(
-                poses: refinedPoses.map(flat16FromMatrix),
-                landmarks: landmarks.map { [$0.x, $0.y, $0.z] },
-                rmsePx: baOut.rmsePx
-            )
-            try JSONEncoder().encode(persisted).write(to: stage2File, options: .atomic)
-            checkpoint.completedStage = .stage2BundleAdjustmentDone
-            checkpoint.stage2RefinedPosesFile = stage2File.lastPathComponent
-            saveCheckpoint(checkpoint, to: checkpointURL)
-        }
-
-        // Stage 3: CostVolume MVS (Plane-Sweep + 8-path SIMD SGM)
-        let stage3PLY = reconDir.appendingPathComponent("stage3_seed_cloud.ply")
-        if checkpoint.completedStage < .stage3DenseMVSDone || !FileManager.default.fileExists(atPath: stage3PLY.path) {
-            try checkNotCancelledOrSuspended()
-            _ = try await preprocessor.runCostVolumeMVS(
-                captureDir: inputFramesDirectory,
-                frameIndices: keptIndices,
-                refinedPoses: refinedPoses,
-                landmarks: landmarks,
-                outputSeedPLY: stage3PLY
-            ) { frac, msg in
-                continuation.yield(ReconstructionProgress(
-                    fractionCompleted: 0.28 + 0.17 * frac,
-                    stage: .denseReconstruction,
-                    message: "Stage 3/5：\(msg)"
-                ))
-            }
-            checkpoint.completedStage = .stage3DenseMVSDone
-            checkpoint.stage3SeedCloudFile = stage3PLY.lastPathComponent
-            saveCheckpoint(checkpoint, to: checkpointURL)
-        }
-
-        // Stage 4 & 5: On-Device 3DGS Training + GOF-TSDF Mesh Extraction
+        // Stage 1: Physical Motion-Blur Filtering (always preserves >= 5 frames)
         try checkNotCancelledOrSuspended()
-        let selectedFrames = keptIndices.compactMap { idx -> KeyframeMeta? in
-            idx >= 0 && idx < allFrames.count ? allFrames[idx] : nil
+        let filterResult = JianshanFrameQualityFilter.filter(frames: allFrames, parameters: FrameQualityParameters())
+        let keptIndices = filterResult.keptIndices.count >= 5 ? filterResult.keptIndices : Array(allFrames.indices)
+        let selectedFrames = keptIndices.map { allFrames[$0] }
+
+        // Stage 2: Universal Pure-Metal MVS (Census + Multi-View Plane-Sweep + Bilateral Aggregation + Consistency)
+        // Runs natively on ALL iPhones (A12 XS Max through A18) with zero MLX dependency!
+        let mvsLongSide = quality == .high ? 320 : (quality == .standard ? 256 : 192)
+        let numDepths = quality == .high ? 64 : 48
+        continuation.yield(ReconstructionProgress(
+            fractionCompleted: 0.08,
+            stage: .matchingFeatures,
+            message: "正在解码 \(selectedFrames.count) 帧并计算多视角 Census 特征..."
+        ))
+
+        var mvsFrames: [PureMetalMVSEngine.Keyframe] = []
+        mvsFrames.reserveCapacity(selectedFrames.count)
+        for (idx, meta) in selectedFrames.enumerated() {
+            try checkNotCancelledOrSuspended()
+            let imgURL = resolveImageURL(for: meta, in: inputFramesDirectory)
+            guard let decoded = decodeFrameForMVS(at: imgURL, targetLongSide: mvsLongSide) else { continue }
+            let c2w = matrixFromFlat16(meta.cameraTransform)
+            let (fx, fy, cx, cy) = parseScaledIntrinsics(
+                raw: meta.intrinsics,
+                origW: decoded.origWidth, origH: decoded.origHeight,
+                scaledW: decoded.width, scaledH: decoded.height
+            )
+            let census = pureMetalMVS.computeCensus(luma: decoded.luma, width: decoded.width, height: decoded.height)
+            guard census.count == decoded.width * decoded.height else { continue }
+            mvsFrames.append(PureMetalMVSEngine.Keyframe(
+                index: idx,
+                width: decoded.width,
+                height: decoded.height,
+                fx: fx, fy: fy, cx: cx, cy: cy,
+                cameraToWorld: c2w,
+                luma: decoded.luma,
+                rgba: decoded.rgba,
+                census: census
+            ))
+            if idx % 4 == 0 {
+                continuation.yield(ReconstructionProgress(
+                    fractionCompleted: 0.08 + 0.14 * Double(idx + 1) / Double(selectedFrames.count),
+                    stage: .matchingFeatures,
+                    message: "特征提取 \(idx + 1)/\(selectedFrames.count)..."
+                ))
+            }
+        }
+        guard mvsFrames.count >= 3 else {
+            throw ReconstructionError.insufficientFrames(minimumRequired: 5)
         }
 
-        let pipelineOut = try await gaussianPipeline.trainAndExtractMesh(
-            captureDir: inputFramesDirectory,
-            frames: selectedFrames,
-            refinedPoses: refinedPoses,
-            seedCloudPLY: stage3PLY,
-            outputDirectory: outputsDir,
-            config: trainingConfig,
-            memoryTier: memoryTier
-        ) { frac, msg in
-            let overall = 0.45 + 0.53 * frac
-            let stage: ReconstructionStage = frac < 0.85 ? .smoothingIterations : .texturing
+        // Compute raw Plane-Sweep MVS depth for every keyframe
+        for i in mvsFrames.indices {
+            try checkNotCancelledOrSuspended()
+            let refs = PureMetalMVSEngine.selectReferences(
+                target: mvsFrames[i],
+                candidates: mvsFrames,
+                maxRefs: 4,
+                minBaseline: 0.03,
+                maxBaseline: 1.5,
+                maxAngleDeg: 45.0
+            )
+            if !refs.isEmpty,
+               let raw = pureMetalMVS.estimateDepth(target: mvsFrames[i], references: refs, depthMin: 0.22, depthMax: 5.0, numDepths: numDepths) {
+                mvsFrames[i].rawDepth = raw.depths
+                mvsFrames[i].rawConf = raw.confidence
+            }
             continuation.yield(ReconstructionProgress(
-                fractionCompleted: overall,
-                stage: stage,
-                message: frac < 0.85 ? "Stage 4/5：\(msg)" : "Stage 5/5：\(msg)"
+                fractionCompleted: 0.22 + 0.30 * Double(i + 1) / Double(mvsFrames.count),
+                stage: .denseReconstruction,
+                message: "多视角稠密立体匹配 \(i + 1)/\(mvsFrames.count)..."
             ))
         }
 
-        // Copy extracted OBJ mesh to requested outputModelURL if caller expects a file there.
-        if let extractedOBJ = pipelineOut.meshOBJURL, extractedOBJ != outputModelURL {
+        // Stage 3: Multi-View Geometric Consistency Filter + High-Res 3D Volumetric TSDF Fusion (GPU Metal)
+        let voxelSize: Float = quality == .high ? 0.012 : (quality == .standard ? 0.016 : 0.024)
+        let tsdf = TSDFFusionEngine(voxelSize: voxelSize, maxChunks: 6144)
+        var integratedFrames = 0
+
+        for i in mvsFrames.indices {
+            try checkNotCancelledOrSuspended()
+            guard let rawD = mvsFrames[i].rawDepth, let rawC = mvsFrames[i].rawConf else { continue }
+            let neighbors: [(kf: PureMetalMVSEngine.Keyframe, depth: [Float])] = mvsFrames.enumerated().compactMap { j, other in
+                guard j != i, let d = other.rawDepth else { return nil }
+                let dist = simd_distance(mvsFrames[i].cameraCenter, other.cameraCenter)
+                guard dist >= 0.025, dist <= 1.5 else { return nil }
+                return (other, d)
+            }
+            let consistent = pureMetalMVS.filterConsistency(
+                target: mvsFrames[i],
+                targetDepth: rawD,
+                targetConf: rawC,
+                neighbors: Array(neighbors.prefix(6)),
+                minConsistent: neighbors.count >= 2 ? 2 : 1,
+                maxRelError: 0.04
+            )
+            guard consistent.validPixelCount >= 80 else { continue }
+
+            let fusionInput = FusionDepthInput(
+                width: mvsFrames[i].width,
+                height: mvsFrames[i].height,
+                depths: consistent.depths,
+                confidence: consistent.confidence,
+                rgbBytes: mvsFrames[i].rgba,
+                camToWorld: mvsFrames[i].cameraToWorld,
+                fx: mvsFrames[i].fx,
+                fy: mvsFrames[i].fy,
+                cx: mvsFrames[i].cx,
+                cy: mvsFrames[i].cy,
+                isLiDAR: false
+            )
+            _ = await tsdf.integrate(fusionInput, sampleStride: 1, frameBaseWeight: 1.0, preferGPU: true)
+            integratedFrames += 1
+
+            continuation.yield(ReconstructionProgress(
+                fractionCompleted: 0.52 + 0.30 * Double(i + 1) / Double(mvsFrames.count),
+                stage: .denseReconstruction,
+                message: "三维体素融合 \(i + 1)/\(mvsFrames.count)..."
+            ))
+        }
+
+        guard integratedFrames >= 2 else {
+            throw ReconstructionError.sessionFailed("多视角匹配深度有效帧不足（请确保拍摄时有足够平移视差且画面纹理清晰）。")
+        }
+
+        try checkNotCancelledOrSuspended()
+        continuation.yield(ReconstructionProgress(
+            fractionCompleted: 0.86,
+            stage: .smoothingIterations,
+            message: "正在抽取连续水密 3D 三角网格并清理浮游噪点..."
+        ))
+
+        let rawMesh = await tsdf.extractFullTerrainMesh(minConfidenceWeight: 0.8)
+        let cleaned = MeshPostProcessor.cleanAndSmooth(rawMesh, smoothingIterations: 2, minComponentTriangles: 24)
+        let finalMesh = cleaned.triangles.isEmpty ? rawMesh : cleaned
+        guard !finalMesh.triangles.isEmpty else {
+            throw ReconstructionError.sessionFailed("体素融合后未提取到有效三维表面，请增加拍摄角度与纹理覆盖后重试。")
+        }
+
+        let meshIO = TerrainMeshIO()
+        let canonicalOBJ = outputsDir.appendingPathComponent("raw_mesh.obj")
+        try meshIO.writeOBJ(finalMesh, to: canonicalOBJ)
+        if outputModelURL != canonicalOBJ {
             if FileManager.default.fileExists(atPath: outputModelURL.path) {
                 try? FileManager.default.removeItem(at: outputModelURL)
             }
-            try? FileManager.default.copyItem(at: extractedOBJ, to: outputModelURL)
+            try FileManager.default.copyItem(at: canonicalOBJ, to: outputModelURL)
         }
 
-        checkpoint.completedStage = .stage5MeshExtractionDone
-        checkpoint.trainingStepCompleted = pipelineOut.iterationsCompleted
-        checkpoint.currentGaussianCount = pipelineOut.gaussianCount
-        checkpoint.pauseReason = nil
-        saveCheckpoint(checkpoint, to: checkpointURL)
-
-        continuation.yield(ReconstructionProgress(
-            fractionCompleted: 1.0,
-            stage: .completed,
-            message: "重建完成（\(pipelineOut.gaussianCount) 高斯，\(pipelineOut.meshTriangleCount) 网格三角面）",
-            outputModelURL: pipelineOut.spzURL
-        ))
-    }
-
-    private func runVolumetricTSDFFallback(
-        projectBundleDir: URL,
-        frames: [KeyframeMeta],
-        outputModelURL: URL,
-        quality: ReconstructionQuality,
-        continuation: AsyncThrowingStream<ReconstructionProgress, Error>.Continuation
-    ) async throws {
-        continuation.yield(ReconstructionProgress(
-            fractionCompleted: 0.15,
-            stage: .preparing,
-            message: "当前设备 GPU 不支持 3DGS SIMD 核，正在启用 3D 体素 TSDF 立体网格重建..."
-        ))
-        let cloudURL = projectBundleDir.appendingPathComponent("preview_cloud.ply")
-        let meshIO = TerrainMeshIO()
-        let cloud = try meshIO.readPLY(from: cloudURL)
-        guard cloud.vertices.count >= 12 else {
-            throw ReconstructionError.insufficientFrames(minimumRequired: 12)
-        }
-
-        let voxelSize: Float = quality == .high ? 0.015 : (quality == .standard ? 0.022 : 0.035)
-        let tsdf = TSDFFusionEngine(voxelSize: voxelSize, maxChunks: 4096)
-        let camPositions: [SIMD3<Float>] = frames.compactMap { kf in
-            guard kf.cameraTransform.count == 16 else { return nil }
-            return SIMD3<Float>(kf.cameraTransform[12], kf.cameraTransform[13], kf.cameraTransform[14])
-        }
-        let sampledCams = camPositions.isEmpty ? [SIMD3<Float>(0, 0, 0)] : Array(camPositions.prefix(8))
-
-        // Build synthetic depth-less 3D point splat integration across camera viewpoints for true 3D Surface Nets
-        let hasColors = cloud.vertexColors.count == cloud.vertices.count
-        var pts3D: [SIMD3<Float>] = []
-        pts3D.reserveCapacity(cloud.vertices.count)
-        for v in cloud.vertices {
-            pts3D.append(SIMD3<Float>(Float(v[0]), Float(v[1]), Float(v[2])))
-        }
-
-        for (idx, cam) in sampledCams.enumerated() {
-            let w = 64, h = 64
-            let fx: Float = 56, fy: Float = 56, cx: Float = 32, cy: Float = 32
-            var depths = [Float](repeating: 0, count: w * h)
-            var conf = [Float](repeating: 0, count: w * h)
-            var rgba = [UInt8](repeating: 0, count: w * h * 4)
-
-            // Look from cam toward centroid of points
-            var centroid = SIMD3<Float>(0, 0, 0)
-            for p in pts3D { centroid += p }
-            centroid /= Float(max(pts3D.count, 1))
-            let fwd = simd_normalize(centroid - cam)
-            let upRef = abs(fwd.y) < 0.9 ? SIMD3<Float>(0, 1, 0) : SIMD3<Float>(1, 0, 0)
-            let right = simd_normalize(simd_cross(fwd, upRef))
-            let up = simd_cross(right, fwd)
-            let c2w = simd_float4x4(
-                SIMD4<Float>(right, 0),
-                SIMD4<Float>(up, 0),
-                SIMD4<Float>(-fwd, 0),
-                SIMD4<Float>(cam, 1)
-            )
-            let w2c = c2w.inverse
-
-            for (pi, p) in pts3D.enumerated() {
-                let lp = w2c * SIMD4<Float>(p, 1)
-                let z = -lp.z
-                guard z > 0.15, z < 15.0 else { continue }
-                let px = Int((fx * (lp.x / z) + cx).rounded())
-                let py = Int((-fy * (lp.y / z) + cy).rounded())
-                guard px >= 0, px < w, py >= 0, py < h else { continue }
-                let cell = py * w + px
-                if depths[cell] == 0 || z < depths[cell] {
-                    depths[cell] = z
-                    conf[cell] = 0.85
-                    let col = hasColors ? cloud.vertexColors[pi] : [UInt8(180), 180, 180]
-                    rgba[cell * 4 + 0] = col[0]
-                    rgba[cell * 4 + 1] = col[1]
-                    rgba[cell * 4 + 2] = col[2]
-                    rgba[cell * 4 + 3] = 255
+        // Optional additive 3DGS pass on Apple7+ (iPhone 12+) when quality == .high
+        let supportsApple7GPU = MTLCreateSystemDefaultDevice()?.supportsFamily(.apple7) ?? false
+        if supportsApple7GPU && quality == .high {
+            do {
+                let stage3PLY = reconDir.appendingPathComponent("stage3_seed_cloud.ply")
+                try meshIO.writePLY(finalMesh, to: stage3PLY)
+                let memoryTier = DeviceMemoryTier.detectCurrent()
+                let trainingConfig = GaussianTrainingConfiguration(quality: quality, memoryTier: memoryTier)
+                let poses = selectedFrames.map { matrixFromFlat16($0.cameraTransform) }
+                let gsOut = try await gaussianPipeline.trainAndExtractMesh(
+                    captureDir: inputFramesDirectory,
+                    frames: selectedFrames,
+                    refinedPoses: poses,
+                    seedCloudPLY: stage3PLY,
+                    outputDirectory: outputsDir,
+                    config: trainingConfig,
+                    memoryTier: memoryTier
+                ) { frac, msg in
+                    continuation.yield(ReconstructionProgress(
+                        fractionCompleted: 0.88 + 0.11 * frac,
+                        stage: .texturing,
+                        message: "3DGS 视觉增强：\(msg)"
+                    ))
                 }
+                continuation.yield(ReconstructionProgress(
+                    fractionCompleted: 1.0,
+                    stage: .completed,
+                    message: "立体网格（\(finalMesh.triangles.count) 面）与 3DGS（\(gsOut.gaussianCount) 高斯）重建完成",
+                    outputModelURL: gsOut.spzURL
+                ))
+                return
+            } catch {
+                // Keep the already-verified Pure-Metal MVS + TSDF 3D mesh intact
             }
-
-            let input = FusionDepthInput(
-                width: w, height: h, depths: depths, confidence: conf, rgbBytes: rgba,
-                camToWorld: c2w, fx: fx, fy: fy, cx: cx, cy: cy, isLiDAR: false
-            )
-            _ = await tsdf.integrate(input, sampleStride: 1, frameBaseWeight: 1.0, preferGPU: false)
-            continuation.yield(ReconstructionProgress(
-                fractionCompleted: 0.2 + 0.6 * Double(idx + 1) / Double(sampledCams.count),
-                stage: .denseReconstruction,
-                message: "正在融合 3D 立体体素特征（视角 \(idx + 1)/\(sampledCams.count)）..."
-            ))
         }
 
-        let rawMesh = await tsdf.extractFullTerrainMesh(minConfidenceWeight: 0.5)
-        let cleaned = MeshPostProcessor.cleanAndSmooth(rawMesh, smoothingIterations: 2, minComponentTriangles: 8)
-        try meshIO.writeOBJ(cleaned, to: outputModelURL)
         continuation.yield(ReconstructionProgress(
             fractionCompleted: 1.0,
             stage: .completed,
-            message: "3D 立体网格重建完成（\(cleaned.triangles.count) 三角面）",
+            message: "纯金属多视角 3D 立体网格重建完成（\(finalMesh.triangles.count) 三角面）",
             outputModelURL: outputModelURL
         ))
     }
 
-    // MARK: - Checkpoint & Utilities
+    // MARK: - Helpers
 
     private func checkNotCancelledOrSuspended() throws {
         if isCancelled || Task.isCancelled {
             throw CancellationError()
         }
         if backgroundSuspended {
-            throw ReconstructionError.sessionFailed("应用已切至后台，当前阶段检查点已保存，切回后点击即可续算。")
-        }
-    }
-
-    private func loadCheckpoint(at url: URL, expectedConfigHash: String) -> JianshanDomain.ReconstructionCheckpoint? {
-        guard let data = try? Data(contentsOf: url),
-              let ckpt = try? JSONDecoder().decode(JianshanDomain.ReconstructionCheckpoint.self, from: data),
-              ckpt.schemaVersion == 3,
-              ckpt.configHash == expectedConfigHash else {
-            return nil
-        }
-        return ckpt
-    }
-
-    private func saveCheckpoint(_ checkpoint: JianshanDomain.ReconstructionCheckpoint, to url: URL) {
-        var copy = checkpoint
-        copy.lastSavedAt = Date()
-        if let data = try? JSONEncoder().encode(copy) {
-            try? data.write(to: url, options: .atomic)
+            throw ReconstructionError.sessionFailed("应用已切至后台，请返回前台重新点击开始重建。")
         }
     }
 
@@ -399,13 +321,60 @@ public actor SpatialReconstructionPipeline: TerrainReconstructor {
         throw ReconstructionError.insufficientFrames(minimumRequired: 5)
     }
 
-    private func flat16FromMatrix(_ m: simd_float4x4) -> [Float] {
-        [
-            m.columns.0.x, m.columns.0.y, m.columns.0.z, m.columns.0.w,
-            m.columns.1.x, m.columns.1.y, m.columns.1.z, m.columns.1.w,
-            m.columns.2.x, m.columns.2.y, m.columns.2.z, m.columns.2.w,
-            m.columns.3.x, m.columns.3.y, m.columns.3.z, m.columns.3.w
+    private func resolveImageURL(for meta: KeyframeMeta, in captureDir: URL) -> URL {
+        let direct = captureDir.appendingPathComponent(meta.imageFilename)
+        if FileManager.default.fileExists(atPath: direct.path) { return direct }
+        return captureDir.appendingPathComponent("frames").appendingPathComponent(meta.imageFilename)
+    }
+
+    private func decodeFrameForMVS(
+        at url: URL,
+        targetLongSide: Int
+    ) -> (rgba: [UInt8], luma: [UInt8], width: Int, height: Int, origWidth: Int, origHeight: Int)? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let origW = props[kCGImagePropertyPixelWidth] as? Int,
+              let origH = props[kCGImagePropertyPixelHeight] as? Int,
+              origW > 0, origH > 0 else { return nil }
+
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: targetLongSide,
+            kCGImageSourceCreateThumbnailWithTransform: false
         ]
+        guard let cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        let w = cgImg.width
+        let h = cgImg.height
+        var rgba = [UInt8](repeating: 0, count: w * h * 4)
+        let ok = CGContext(
+            data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        )?.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h)) != nil
+        guard ok else { return nil }
+
+        var luma = [UInt8](repeating: 0, count: w * h)
+        for i in 0..<(w * h) {
+            let r = Int(rgba[i * 4 + 0])
+            let g = Int(rgba[i * 4 + 1])
+            let b = Int(rgba[i * 4 + 2])
+            luma[i] = UInt8(clamping: (77 * r + 150 * g + 29 * b) >> 8)
+        }
+        return (rgba, luma, w, h, origW, origH)
+    }
+
+    private func parseScaledIntrinsics(
+        raw: [Float],
+        origW: Int, origH: Int,
+        scaledW: Int, scaledH: Int
+    ) -> (fx: Float, fy: Float, cx: Float, cy: Float) {
+        let sx = Float(scaledW) / Float(max(origW, 1))
+        let sy = Float(scaledH) / Float(max(origH, 1))
+        if raw.count >= 9 && raw[0] > 10 && raw[4] > 10 {
+            return (raw[0] * sx, raw[4] * sy, raw[6] * sx, raw[7] * sy)
+        }
+        let f = Float(max(scaledW, scaledH)) * 0.85
+        return (f, f, Float(scaledW) * 0.5, Float(scaledH) * 0.5)
     }
 
     private func matrixFromFlat16(_ a: [Float]) -> simd_float4x4 {

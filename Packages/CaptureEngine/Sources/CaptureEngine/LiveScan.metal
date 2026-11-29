@@ -51,121 +51,36 @@ fragment float4 live_camera_fragment(
     return float4(clamp(float3(r, g, b), 0.0, 1.0), 1.0);
 }
 
-// MARK: - Pass 1: Instanced 7-Level Multi-Resolution Gaussian Surfels (Streaming MVS)
-
-struct GPUSurfel {
-    float3 position;
-    float  sigma;
-    float3 normal;
-    uint   rgba8;
-};
-
-struct SurfelUniforms {
-    float4x4 viewProjection;
-    float4   cameraPosition;
-    float    extentSigmas;
-    float    minFacingCosine;
-};
-
-struct SurfelVertexOut {
-    float4 position [[position]];
-    float2 localSigma;
-    float4 color;
-};
-
-vertex SurfelVertexOut live_surfel_vertex(
-    uint vid [[vertex_id]],
-    uint iid [[instance_id]],
-    const device GPUSurfel* surfels [[buffer(0)]],
-    constant SurfelUniforms& u [[buffer(1)]]
-) {
-    const float2 corners[4] = {
-        float2(-1.0, -1.0),
-        float2( 1.0, -1.0),
-        float2(-1.0,  1.0),
-        float2( 1.0,  1.0)
-    };
-    GPUSurfel s = surfels[iid];
-    float3 viewDir = normalize(u.cameraPosition.xyz - s.position);
-    float3 n = length(s.normal) > 1e-4 ? normalize(s.normal) : viewDir;
-    if (dot(n, viewDir) < 0.0) n = -n;
-
-    // Tilt grazing surfels slightly toward camera so thin surfaces stay legible
-    float facing = dot(n, viewDir);
-    if (facing < u.minFacingCosine) {
-        n = normalize(mix(n, viewDir, (u.minFacingCosine - facing) / max(1.0 - facing, 1e-3)));
-    }
-
-    float3 upRef = abs(n.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
-    float3 tangent = normalize(cross(upRef, n));
-    float3 bitangent = cross(n, tangent);
-
-    float2 c = corners[vid] * u.extentSigmas;
-    float3 worldPos = s.position + (tangent * c.x + bitangent * c.y) * s.sigma;
-
-    SurfelVertexOut out;
-    out.position = u.viewProjection * float4(worldPos, 1.0);
-    out.localSigma = c;
-    float r = float(s.rgba8 & 0xFFu) / 255.0;
-    float g = float((s.rgba8 >> 8) & 0xFFu) / 255.0;
-    float b = float((s.rgba8 >> 16) & 0xFFu) / 255.0;
-    float a = float((s.rgba8 >> 24) & 0xFFu) / 255.0;
-    out.color = float4(r, g, b, a);
-    return out;
-}
-
-fragment float4 live_surfel_fragment(SurfelVertexOut in [[stage_in]]) {
-    float r2 = dot(in.localSigma, in.localSigma);
-    if (r2 > 1.0) discard_fragment();
-    float edge = smoothstep(1.0, 0.45, r2);
-    float alpha = in.color.a * edge;
-    if (alpha < 0.05) discard_fragment();
-    // Crisp theme-teal micro-dots blended slightly with real surface hue
-    float3 themeTeal = float3(0.28, 0.92, 0.86);
-    float3 col = mix(themeTeal, in.color.rgb, 0.25);
-    return float4(col, alpha);
-}
-
-// MARK: - Pass 1b: Crisp 3D Triangle Wireframe Mesh
-
-struct WireframeUniforms {
-    float4x4 viewProjection;
-};
-
-struct WireframeVertex {
-    float3 position;
-};
-
-vertex float4 live_wireframe_vertex(
-    const device WireframeVertex* verts [[buffer(0)]],
-    constant WireframeUniforms& u [[buffer(1)]],
-    uint vid [[vertex_id]]
-) {
-    return u.viewProjection * float4(verts[vid].position, 1.0);
-}
-
-fragment float4 live_wireframe_fragment() {
-    return float4(0.28, 0.92, 0.86, 0.78);
-}
-
-// MARK: - Pass 2: Camera Frustum Trajectory Lines
+// MARK: - Pass 1a & 1b: Single Continuous Adaptive Subdividing Triangle Mesh
 
 struct MeshUniforms {
     float4x4 viewProjection;
 };
 
-struct FrustumVertex {
+struct MeshVertex {
     float3 position;
 };
 
-vertex float4 live_frustum_vertex(
-    const device FrustumVertex* verts [[buffer(0)]],
+vertex float4 live_mesh_vertex(
+    const device MeshVertex* verts [[buffer(0)]],
     constant MeshUniforms& u [[buffer(1)]],
     uint vid [[vertex_id]]
 ) {
     return u.viewProjection * float4(verts[vid].position, 1.0);
 }
 
+// Subtle translucent teal tint on covered triangles so user sees covered vs uncovered areas clearly
+fragment float4 live_mesh_fill_fragment() {
+    return float4(0.18, 0.86, 0.82, 0.14);
+}
+
+// Crisp theme-teal wireframe edges of the adaptive subdividing triangle mesh
+fragment float4 live_mesh_wireframe_fragment() {
+    return float4(0.28, 0.94, 0.88, 0.85);
+}
+
+// MARK: - Pass 2: Camera Frustum Trajectory Lines
+
 fragment float4 live_frustum_fragment() {
-    return float4(0.30, 0.92, 0.85, 0.55);
+    return float4(0.95, 0.98, 1.0, 0.45);
 }

@@ -7,27 +7,14 @@ import ARKit
 import simd
 import os
 
-/// Single-MTKView live scan renderer (RFC v3.0 §5.1):
+/// Single-MTKView live scan renderer (Pure Metal, Apple5 / A12+ compatible):
 /// - Pass 0: Zero-copy `CVMetalTextureCache` YCbCr -> RGB camera feed (60fps, zero lag).
-/// - Pass 1 (recording only): Instanced 7-level multi-resolution Gaussian Surfels from Streaming MVS.
+/// - Pass 1a (recording only): Subtle translucent teal surface fill of the single continuous adaptive mesh.
+/// - Pass 1b (recording only): Crisp theme-teal triangle wireframe edges showing live subdivision.
 /// - Pass 2 (recording only): Semi-transparent camera frustum trajectory lines.
 public final class LiveScanMetalView: MTKView, MTKViewDelegate {
-    private struct GPUSurfel {
-        var position: SIMD3<Float>
-        var sigma: Float
-        var normal: SIMD3<Float>
-        var rgba8: UInt32
-    }
-
     private struct CameraUniforms {
         var displayTransform: simd_float3x3
-    }
-
-    private struct SurfelUniforms {
-        var viewProjection: simd_float4x4
-        var cameraPosition: SIMD4<Float>
-        var extentSigmas: Float
-        var minFacingCosine: Float
     }
 
     private struct MeshUniforms {
@@ -37,8 +24,8 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
     private struct RenderState {
         var latestFrame: ARFrame?
         var isScanningActive: Bool = false
-        var surfelBuffer: MTLBuffer?
-        var surfelCount: Int = 0
+        var fillBuffer: MTLBuffer?
+        var fillVertexCount: Int = 0
         var wireframeBuffer: MTLBuffer?
         var wireframeVertexCount: Int = 0
         var frustumBuffer: MTLBuffer?
@@ -50,8 +37,8 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
     private var textureCache: CVMetalTextureCache?
 
     private var cameraPSO: MTLRenderPipelineState?
-    private var surfelPSO: MTLRenderPipelineState?
-    private var wireframePSO: MTLRenderPipelineState?
+    private var meshFillPSO: MTLRenderPipelineState?
+    private var meshWirePSO: MTLRenderPipelineState?
     private var frustumPSO: MTLRenderPipelineState?
     private var depthDisabledDSS: MTLDepthStencilState?
 
@@ -91,35 +78,33 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         camDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
         cameraPSO = try? device.makeRenderPipelineState(descriptor: camDesc)
 
-        // Pass 1: Instanced Gaussian Surfels (alpha-blended over camera feed)
-        let surfelDesc = MTLRenderPipelineDescriptor()
-        surfelDesc.vertexFunction = lib.makeFunction(name: "live_surfel_vertex")
-        surfelDesc.fragmentFunction = lib.makeFunction(name: "live_surfel_fragment")
-        surfelDesc.colorAttachments[0].pixelFormat = colorPixelFormat
-        surfelDesc.colorAttachments[0].isBlendingEnabled = true
-        surfelDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        surfelDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        surfelDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
-        surfelDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-        surfelDesc.depthAttachmentPixelFormat = depthStencilPixelFormat
-        surfelDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
-        surfelPSO = try? device.makeRenderPipelineState(descriptor: surfelDesc)
+        // Pass 1a: Adaptive mesh translucent coverage fill
+        let fillDesc = MTLRenderPipelineDescriptor()
+        fillDesc.vertexFunction = lib.makeFunction(name: "live_mesh_vertex")
+        fillDesc.fragmentFunction = lib.makeFunction(name: "live_mesh_fill_fragment")
+        fillDesc.colorAttachments[0].pixelFormat = colorPixelFormat
+        fillDesc.colorAttachments[0].isBlendingEnabled = true
+        fillDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        fillDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        fillDesc.depthAttachmentPixelFormat = depthStencilPixelFormat
+        fillDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
+        meshFillPSO = try? device.makeRenderPipelineState(descriptor: fillDesc)
 
-        // Pass 1b: Crisp 3D Triangle Wireframe Mesh
+        // Pass 1b: Adaptive mesh crisp triangle wireframe
         let wireDesc = MTLRenderPipelineDescriptor()
-        wireDesc.vertexFunction = lib.makeFunction(name: "live_wireframe_vertex")
-        wireDesc.fragmentFunction = lib.makeFunction(name: "live_wireframe_fragment")
+        wireDesc.vertexFunction = lib.makeFunction(name: "live_mesh_vertex")
+        wireDesc.fragmentFunction = lib.makeFunction(name: "live_mesh_wireframe_fragment")
         wireDesc.colorAttachments[0].pixelFormat = colorPixelFormat
         wireDesc.colorAttachments[0].isBlendingEnabled = true
         wireDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
         wireDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
         wireDesc.depthAttachmentPixelFormat = depthStencilPixelFormat
         wireDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
-        wireframePSO = try? device.makeRenderPipelineState(descriptor: wireDesc)
+        meshWirePSO = try? device.makeRenderPipelineState(descriptor: wireDesc)
 
         // Pass 2: Frustum lines
         let frustDesc = MTLRenderPipelineDescriptor()
-        frustDesc.vertexFunction = lib.makeFunction(name: "live_frustum_vertex")
+        frustDesc.vertexFunction = lib.makeFunction(name: "live_mesh_vertex")
         frustDesc.fragmentFunction = lib.makeFunction(name: "live_frustum_fragment")
         frustDesc.colorAttachments[0].pixelFormat = colorPixelFormat
         frustDesc.colorAttachments[0].isBlendingEnabled = true
@@ -143,60 +128,28 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         stateLock.withLock { $0.isScanningActive = active }
     }
 
-    /// Packs and swaps back-to-front sorted 7-level surfels into a GPU buffer.
-    public func updateSurfels(_ surfels: [CaptureSurfelMap.Surfel], eye: SIMD3<Float>) {
+    public func updateAdaptiveMesh(_ data: AdaptiveSurfaceMesh.MeshRenderData?) {
         guard let device else { return }
-        guard !surfels.isEmpty else {
+        guard let data, !data.fillVertices.isEmpty, !data.edgeVertices.isEmpty else {
             stateLock.withLock {
-                $0.surfelBuffer = nil
-                $0.surfelCount = 0
-            }
-            return
-        }
-
-        let sorted = surfels.sorted { a, b in
-            let da = a.position - eye
-            let db = b.position - eye
-            return simd_dot(da, da) > simd_dot(db, db)
-        }
-        let capped = sorted.prefix(65_000)
-        var packed: [GPUSurfel] = []
-        packed.reserveCapacity(capped.count)
-        for s in capped {
-            let r = UInt32(clamping: Int((s.color.x * 255.0).rounded()))
-            let g = UInt32(clamping: Int((s.color.y * 255.0).rounded()))
-            let b = UInt32(clamping: Int((s.color.z * 255.0).rounded()))
-            let a = UInt32(clamping: Int((s.splatOpacity * 215.0).rounded()))
-            let rgba = r | (g << 8) | (b << 16) | (a << 24)
-            let crispSigma = min(0.008, max(0.003, s.splatSigma * 0.45))
-            packed.append(GPUSurfel(position: s.position, sigma: crispSigma, normal: s.normal, rgba8: rgba))
-        }
-        guard !packed.isEmpty,
-              let buf = device.makeBuffer(bytes: packed, length: packed.count * MemoryLayout<GPUSurfel>.stride, options: .storageModeShared) else {
-            return
-        }
-        stateLock.withLock {
-            $0.surfelBuffer = buf
-            $0.surfelCount = packed.count
-        }
-    }
-
-    public func updateWireframeEdges(_ vertices: [SIMD3<Float>]) {
-        guard let device else { return }
-        guard vertices.count >= 2 else {
-            stateLock.withLock {
+                $0.fillBuffer = nil
+                $0.fillVertexCount = 0
                 $0.wireframeBuffer = nil
                 $0.wireframeVertexCount = 0
             }
             return
         }
-        let capped = Array(vertices.prefix(120_000))
-        guard let buf = device.makeBuffer(bytes: capped, length: capped.count * MemoryLayout<SIMD3<Float>>.stride, options: .storageModeShared) else {
+        let fillCapped = Array(data.fillVertices.prefix(90_000))
+        let edgeCapped = Array(data.edgeVertices.prefix(180_000))
+        guard let fBuf = device.makeBuffer(bytes: fillCapped, length: fillCapped.count * MemoryLayout<SIMD3<Float>>.stride, options: .storageModeShared),
+              let eBuf = device.makeBuffer(bytes: edgeCapped, length: edgeCapped.count * MemoryLayout<SIMD3<Float>>.stride, options: .storageModeShared) else {
             return
         }
         stateLock.withLock {
-            $0.wireframeBuffer = buf
-            $0.wireframeVertexCount = capped.count
+            $0.fillBuffer = fBuf
+            $0.fillVertexCount = fillCapped.count
+            $0.wireframeBuffer = eBuf
+            $0.wireframeVertexCount = edgeCapped.count
         }
     }
 
@@ -289,39 +242,31 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
 
         let viewMat = frame.camera.viewMatrix(for: .portrait)
         let projMat = frame.camera.projectionMatrix(for: .portrait, viewportSize: viewSize, zNear: 0.05, zFar: 25.0)
-        let camCol = frame.camera.transform.columns.3
+        var meshU = MeshUniforms(viewProjection: projMat * viewMat)
 
-        // Pass 1a: Crisp theme-colored surface micro-dots
-        if let sBuf = snapshot.surfelBuffer, snapshot.surfelCount > 0,
-           let surfelPSO, let depthDisabledDSS {
-            var surfelU = SurfelUniforms(
-                viewProjection: projMat * viewMat,
-                cameraPosition: SIMD4<Float>(camCol.x, camCol.y, camCol.z, 1.0),
-                extentSigmas: 1.0,
-                minFacingCosine: 0.9
-            )
-            enc.setRenderPipelineState(surfelPSO)
+        // Pass 1a: Translucent coverage fill of the single continuous adaptive mesh
+        if let fBuf = snapshot.fillBuffer, snapshot.fillVertexCount >= 3,
+           let meshFillPSO, let depthDisabledDSS {
+            enc.setRenderPipelineState(meshFillPSO)
             enc.setDepthStencilState(depthDisabledDSS)
-            enc.setVertexBuffer(sBuf, offset: 0, index: 0)
-            enc.setVertexBytes(&surfelU, length: MemoryLayout<SurfelUniforms>.stride, index: 1)
-            enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: snapshot.surfelCount)
+            enc.setVertexBuffer(fBuf, offset: 0, index: 0)
+            enc.setVertexBytes(&meshU, length: MemoryLayout<MeshUniforms>.stride, index: 1)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: snapshot.fillVertexCount)
         }
 
-        // Pass 1b: Crisp 3D triangle wireframe mesh
+        // Pass 1b: Crisp theme-teal triangle wireframe edges
         if let wBuf = snapshot.wireframeBuffer, snapshot.wireframeVertexCount >= 2,
-           let wireframePSO, let depthDisabledDSS {
-            var wireU = MeshUniforms(viewProjection: projMat * viewMat)
-            enc.setRenderPipelineState(wireframePSO)
+           let meshWirePSO, let depthDisabledDSS {
+            enc.setRenderPipelineState(meshWirePSO)
             enc.setDepthStencilState(depthDisabledDSS)
             enc.setVertexBuffer(wBuf, offset: 0, index: 0)
-            enc.setVertexBytes(&wireU, length: MemoryLayout<MeshUniforms>.stride, index: 1)
+            enc.setVertexBytes(&meshU, length: MemoryLayout<MeshUniforms>.stride, index: 1)
             enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: snapshot.wireframeVertexCount)
         }
 
         // Pass 2: Camera frustum trajectory lines
         if let fBuf = snapshot.frustumBuffer, snapshot.frustumVertexCount >= 2,
            let frustumPSO, let depthDisabledDSS {
-            var meshU = MeshUniforms(viewProjection: projMat * viewMat)
             enc.setRenderPipelineState(frustumPSO)
             enc.setDepthStencilState(depthDisabledDSS)
             enc.setVertexBuffer(fBuf, offset: 0, index: 0)

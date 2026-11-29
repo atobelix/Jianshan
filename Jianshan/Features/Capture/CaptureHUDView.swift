@@ -193,7 +193,7 @@ public struct CaptureHUDView: View {
             }
 
             Text(viewModel.isRecording
-                 ? (viewModel.capturedFrames < 5 ? "采集关键帧 \(viewModel.capturedFrames)/5 · 请缓慢多角度移动" : "扫描中 · 青色三角格网与点云为已覆盖立体表面")
+                 ? (viewModel.capturedFrames < 5 ? "采集关键帧 \(viewModel.capturedFrames)/5 · 请缓慢平移建立立体视差" : "扫描中 · 连续三角网自适应细分贴合中")
                  : "点击开始采集（至少需 5 帧）")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.white.opacity(0.85))

@@ -12,9 +12,7 @@ let package = Package(
     dependencies: [
         .package(path: "../JianshanDomain"),
         .package(path: "../GeodesyEngine"),
-        .package(path: "../GeometryCore"),
-        .package(path: "../SpatialFusionCore"),
-        .package(url: "https://github.com/ml-explore/mlx-swift", "0.30.0"..<"0.31.5")
+        .package(path: "../SpatialFusionCore")
     ],
     targets: [
         .target(
@@ -22,9 +20,7 @@ let package = Package(
             dependencies: [
                 "JianshanDomain",
                 "GeodesyEngine",
-                "GeometryCore",
-                "SpatialFusionCore",
-                .product(name: "MLX", package: "mlx-swift")
+                "SpatialFusionCore"
             ],
             path: "Sources/CaptureEngine"
         )
