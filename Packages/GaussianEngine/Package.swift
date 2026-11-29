@@ -13,7 +13,7 @@ let package = Package(
     dependencies: [
         .package(path: "../JianshanDomain"),
         .package(path: "../GeometryCore"),
-        .package(url: "https://github.com/ml-explore/mlx-swift", from: "0.33.0"),
+        .package(url: "https://github.com/ml-explore/mlx-swift", "0.30.0"..<"0.31.5"),
         .package(url: "https://github.com/scier/spz-swift.git", from: "2.1.0")
     ],
     targets: [
