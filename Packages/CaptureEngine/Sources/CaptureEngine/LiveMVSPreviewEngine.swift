@@ -34,7 +34,7 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
         private let onMeshUpdated: @Sendable (LiveMeshRenderData) -> Void
 
         init(onMeshUpdated: @escaping @Sendable (LiveMeshRenderData) -> Void) {
-            self.tsdf = TSDFFusionEngine(voxelSize: 0.032, maxChunks: 1536)
+            self.tsdf = TSDFFusionEngine(voxelSize: 0.038, maxChunks: 1536)
             self.onMeshUpdated = onMeshUpdated
         }
 
@@ -74,7 +74,7 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
             )
             _ = await tsdf.integrate(input, sampleStride: 2, frameBaseWeight: 1.0, preferGPU: true)
             guard !stopped, generation == expectedGen else { return }
-            let snap = await tsdf.extractIncrementalLiveSnapshot(minConfidenceWeight: 1.0)
+            let snap = await tsdf.extractIncrementalLiveSnapshot(minConfidenceWeight: 0.75)
             emitSnapshot(snap)
         }
 
@@ -147,7 +147,7 @@ public final class LiveMVSPreviewEngine: @unchecked Sendable {
                         )
                         _ = await tsdf.integrate(input, sampleStride: 1, frameBaseWeight: 1.0, preferGPU: true)
                         guard !stopped, generation == expectedGen else { return }
-                        let snap = await tsdf.extractIncrementalLiveSnapshot(minConfidenceWeight: 1.0)
+                        let snap = await tsdf.extractIncrementalLiveSnapshot(minConfidenceWeight: 0.75)
                         emitSnapshot(snap)
                     }
                 }

@@ -105,7 +105,8 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
             scaledIntrinsics.append(k)
             features.append(feat)
 
-            if i % 8 == 0 {
+            if i % 4 == 0 {
+                await Task.yield()
                 let frac = 0.05 + 0.35 * Double(i + 1) / Double(selected.count)
                 progress(frac, "特征提取 \(i + 1)/\(selected.count)...")
             }
@@ -149,16 +150,32 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
             return r
         }
 
-        let batchPairs = pairs.map { (a: features[$0.0], b: features[$0.1], epipolar: nil as ORBPipeline.EpipolarGuide?) }
-        let batchMatches = ORBPipeline.matchBatch(batchPairs, loweRatio: 0.80)
-        for (pairIdx, matches) in batchMatches.enumerated() {
-            let (a, b) = pairs[pairIdx]
-            for m in matches where m.distance <= 56 {
-                let ra = find(kpToGlobal[a][m.queryIdx])
-                let rb = find(kpToGlobal[b][m.trainIdx])
-                if ra != rb { parent[rb] = ra }
-            }
+        // Epipolar-guided small-batch matching (16 pairs per GPU flush) prevents Metal watchdog hang
+        let batchPairs = pairs.map { (a, b) in
+            let fMat = fundamentalMatrix(
+                vmA: initialViewmats[a], kA: scaledIntrinsics[a],
+                vmB: initialViewmats[b], kB: scaledIntrinsics[b]
+            )
+            let guide = fMat.map { ORBPipeline.EpipolarGuide(fundamentalAB: $0, bandPx: 36.0) }
+            return (a: features[a], b: features[b], epipolar: guide)
         }
+        let batchSize = 16
+        for start in stride(from: 0, to: batchPairs.count, by: batchSize) {
+            await Task.yield()
+            let end = min(batchPairs.count, start + batchSize)
+            let subMatches = ORBPipeline.matchBatch(Array(batchPairs[start..<end]), loweRatio: 0.80, pairsPerEval: batchSize)
+            for (offset, matches) in subMatches.enumerated() {
+                let (a, b) = pairs[start + offset]
+                for m in matches where m.distance <= 56 {
+                    let ra = find(kpToGlobal[a][m.queryIdx])
+                    let rb = find(kpToGlobal[b][m.trainIdx])
+                    if ra != rb { parent[rb] = ra }
+                }
+            }
+            let frac = 0.45 + 0.20 * Double(end) / Double(max(1, batchPairs.count))
+            progress(frac, "特征匹配 \(end)/\(batchPairs.count)...")
+        }
+        MLX.Memory.clearCache()
 
         var tracksByRoot: [Int: [(frame: Int, pixel: SIMD2<Float>)]] = [:]
         for gid in 0..<parent.count {
@@ -341,6 +358,44 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
     }
 
     // MARK: - Helpers
+
+    /// Computes row-major 3x3 Fundamental matrix `F_ab = K_b^-T [t]_x R K_a^-1` from OpenCV viewmats.
+    private func fundamentalMatrix(
+        vmA: [Float], kA: Intrinsics,
+        vmB: [Float], kB: Intrinsics
+    ) -> [Float]? {
+        guard vmA.count == 16, vmB.count == 16,
+              kA.fx > 1, kA.fy > 1, kB.fx > 1, kB.fy > 1 else { return nil }
+        let rA = simd_float3x3(rows: [SIMD3(vmA[0], vmA[1], vmA[2]), SIMD3(vmA[4], vmA[5], vmA[6]), SIMD3(vmA[8], vmA[9], vmA[10])])
+        let tA = SIMD3<Float>(vmA[3], vmA[7], vmA[11])
+        let rB = simd_float3x3(rows: [SIMD3(vmB[0], vmB[1], vmB[2]), SIMD3(vmB[4], vmB[5], vmB[6]), SIMD3(vmB[8], vmB[9], vmB[10])])
+        let tB = SIMD3<Float>(vmB[3], vmB[7], vmB[11])
+        let rRel = rB * rA.transpose
+        let tRel = tB - rRel * tA
+        guard simd_length(tRel) > 0.01 else { return nil }
+        let tx = simd_float3x3(rows: [
+            SIMD3(0, -tRel.z, tRel.y),
+            SIMD3(tRel.z, 0, -tRel.x),
+            SIMD3(-tRel.y, tRel.x, 0)
+        ])
+        let eMat = tx * rRel
+        let kAInv = simd_float3x3(rows: [
+            SIMD3(1.0 / kA.fx, 0, -kA.cx / kA.fx),
+            SIMD3(0, 1.0 / kA.fy, -kA.cy / kA.fy),
+            SIMD3(0, 0, 1)
+        ])
+        let kBInvT = simd_float3x3(rows: [
+            SIMD3(1.0 / kB.fx, 0, 0),
+            SIMD3(0, 1.0 / kB.fy, 0),
+            SIMD3(-kB.cx / kB.fx, -kB.cy / kB.fy, 1)
+        ])
+        let fMat = kBInvT * eMat * kAInv
+        return [
+            fMat[0][0], fMat[1][0], fMat[2][0],
+            fMat[0][1], fMat[1][1], fMat[2][1],
+            fMat[0][2], fMat[1][2], fMat[2][2]
+        ]
+    }
 
     private func spatialLoopCandidates(viewmats: [[Float]], minGap: Int = 10, maxPerFrame: Int = 3) -> [(Int, Int)] {
         let n = viewmats.count

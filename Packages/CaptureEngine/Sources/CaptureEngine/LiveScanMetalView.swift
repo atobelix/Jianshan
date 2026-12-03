@@ -9,10 +9,9 @@ import os
 
 /// Single-MTKView live scan renderer (Pure Metal, Apple5 / A12+ compatible):
 /// - Pass 0: Zero-copy `CVMetalTextureCache` YCbCr -> RGB camera feed (60fps, zero lag).
-/// - Pass 1a (recording only): Z-buffered translucent coverage surface of the single continuous adaptive mesh
-///   (warm amber on coarse uncovered areas, calm theme-teal on tightly fitted refined areas).
-/// - Pass 1b (recording only): Depth-biased crisp triangle wireframe edges showing live subdivision.
-/// - Pass 2 (recording only): Semi-transparent camera frustum trajectory lines.
+/// - Pass 1 (recording only): Real 3D TSDF mesh depth + stencil stamp (`stencil = 1`, color write OFF).
+/// - Pass 2 (recording only): Translucent cobalt-blue veil drawn ONLY where `stencil == 0` (unscanned areas).
+/// - Pass 3 (recording only): Depth-tested crisp white 3D triangle wireframe hugging scanned real surfaces.
 public final class LiveScanMetalView: MTKView, MTKViewDelegate {
     private struct CameraUniforms {
         var displayTransform: simd_float3x3
@@ -29,8 +28,6 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         var fillVertexCount: Int = 0
         var wireframeBuffer: MTLBuffer?
         var wireframeVertexCount: Int = 0
-        var frustumBuffer: MTLBuffer?
-        var frustumVertexCount: Int = 0
     }
 
     private let stateLock = OSAllocatedUnfairLock(initialState: RenderState())
@@ -38,12 +35,14 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
     private var textureCache: CVMetalTextureCache?
 
     private var cameraPSO: MTLRenderPipelineState?
-    private var meshFillPSO: MTLRenderPipelineState?
+    private var meshMaskPSO: MTLRenderPipelineState?
+    private var veilPSO: MTLRenderPipelineState?
     private var meshWirePSO: MTLRenderPipelineState?
-    private var frustumPSO: MTLRenderPipelineState?
+
     private var depthDisabledDSS: MTLDepthStencilState?
-    private var depthWriteDSS: MTLDepthStencilState?
-    private var depthTestReadOnlyDSS: MTLDepthStencilState?
+    private var depthAndStencilStampDSS: MTLDepthStencilState?
+    private var stencilEqualZeroDSS: MTLDepthStencilState?
+    private var wireframeDepthTestDSS: MTLDepthStencilState?
 
     public init(frame: CGRect = .zero) {
         let dev = MTLCreateSystemDefaultDevice()
@@ -81,19 +80,29 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         camDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
         cameraPSO = try? device.makeRenderPipelineState(descriptor: camDesc)
 
-        // Pass 1a: Adaptive mesh translucent coverage fill
-        let fillDesc = MTLRenderPipelineDescriptor()
-        fillDesc.vertexFunction = lib.makeFunction(name: "live_mesh_vertex")
-        fillDesc.fragmentFunction = lib.makeFunction(name: "live_mesh_fill_fragment")
-        fillDesc.colorAttachments[0].pixelFormat = colorPixelFormat
-        fillDesc.colorAttachments[0].isBlendingEnabled = true
-        fillDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        fillDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        fillDesc.depthAttachmentPixelFormat = depthStencilPixelFormat
-        fillDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
-        meshFillPSO = try? device.makeRenderPipelineState(descriptor: fillDesc)
+        // Pass 1: Invisible 3D mesh depth + stencil stamp (color write disabled)
+        let maskDesc = MTLRenderPipelineDescriptor()
+        maskDesc.vertexFunction = lib.makeFunction(name: "live_mesh_vertex")
+        maskDesc.fragmentFunction = lib.makeFunction(name: "live_mesh_mask_fragment")
+        maskDesc.colorAttachments[0].pixelFormat = colorPixelFormat
+        maskDesc.colorAttachments[0].writeMask = []
+        maskDesc.depthAttachmentPixelFormat = depthStencilPixelFormat
+        maskDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
+        meshMaskPSO = try? device.makeRenderPipelineState(descriptor: maskDesc)
 
-        // Pass 1b: Adaptive mesh crisp triangle wireframe
+        // Pass 2: Fullscreen blue veil masked by stencil == 0
+        let veilDesc = MTLRenderPipelineDescriptor()
+        veilDesc.vertexFunction = lib.makeFunction(name: "live_veil_vertex")
+        veilDesc.fragmentFunction = lib.makeFunction(name: "live_veil_fragment")
+        veilDesc.colorAttachments[0].pixelFormat = colorPixelFormat
+        veilDesc.colorAttachments[0].isBlendingEnabled = true
+        veilDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+        veilDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        veilDesc.depthAttachmentPixelFormat = depthStencilPixelFormat
+        veilDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
+        veilPSO = try? device.makeRenderPipelineState(descriptor: veilDesc)
+
+        // Pass 3: Crisp white 3D triangle wireframe edges
         let wireDesc = MTLRenderPipelineDescriptor()
         wireDesc.vertexFunction = lib.makeFunction(name: "live_mesh_vertex")
         wireDesc.fragmentFunction = lib.makeFunction(name: "live_mesh_wireframe_fragment")
@@ -105,32 +114,43 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         wireDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
         meshWirePSO = try? device.makeRenderPipelineState(descriptor: wireDesc)
 
-        // Pass 2: Frustum lines
-        let frustDesc = MTLRenderPipelineDescriptor()
-        frustDesc.vertexFunction = lib.makeFunction(name: "live_mesh_vertex")
-        frustDesc.fragmentFunction = lib.makeFunction(name: "live_frustum_fragment")
-        frustDesc.colorAttachments[0].pixelFormat = colorPixelFormat
-        frustDesc.colorAttachments[0].isBlendingEnabled = true
-        frustDesc.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
-        frustDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        frustDesc.depthAttachmentPixelFormat = depthStencilPixelFormat
-        frustDesc.stencilAttachmentPixelFormat = depthStencilPixelFormat
-        frustumPSO = try? device.makeRenderPipelineState(descriptor: frustDesc)
-
         let offDss = MTLDepthStencilDescriptor()
         offDss.depthCompareFunction = .always
         offDss.isDepthWriteEnabled = false
         depthDisabledDSS = device.makeDepthStencilState(descriptor: offDss)
 
-        let writeDss = MTLDepthStencilDescriptor()
-        writeDss.depthCompareFunction = .lessEqual
-        writeDss.isDepthWriteEnabled = true
-        depthWriteDSS = device.makeDepthStencilState(descriptor: writeDss)
+        let stampStencil = MTLStencilDescriptor()
+        stampStencil.stencilCompareFunction = .always
+        stampStencil.stencilFailureOperation = .keep
+        stampStencil.depthFailureOperation = .keep
+        stampStencil.depthStencilPassOperation = .replace
+        stampStencil.readMask = 0xFF
+        stampStencil.writeMask = 0xFF
+        let stampDss = MTLDepthStencilDescriptor()
+        stampDss.depthCompareFunction = .lessEqual
+        stampDss.isDepthWriteEnabled = true
+        stampDss.frontFaceStencil = stampStencil
+        stampDss.backFaceStencil = stampStencil
+        depthAndStencilStampDSS = device.makeDepthStencilState(descriptor: stampDss)
 
-        let readDss = MTLDepthStencilDescriptor()
-        readDss.depthCompareFunction = .lessEqual
-        readDss.isDepthWriteEnabled = false
-        depthTestReadOnlyDSS = device.makeDepthStencilState(descriptor: readDss)
+        let veilStencil = MTLStencilDescriptor()
+        veilStencil.stencilCompareFunction = .equal
+        veilStencil.stencilFailureOperation = .keep
+        veilStencil.depthFailureOperation = .keep
+        veilStencil.depthStencilPassOperation = .keep
+        veilStencil.readMask = 0xFF
+        veilStencil.writeMask = 0x00
+        let veilDss = MTLDepthStencilDescriptor()
+        veilDss.depthCompareFunction = .always
+        veilDss.isDepthWriteEnabled = false
+        veilDss.frontFaceStencil = veilStencil
+        veilDss.backFaceStencil = veilStencil
+        stencilEqualZeroDSS = device.makeDepthStencilState(descriptor: veilDss)
+
+        let wireDss = MTLDepthStencilDescriptor()
+        wireDss.depthCompareFunction = .lessEqual
+        wireDss.isDepthWriteEnabled = false
+        wireframeDepthTestDSS = device.makeDepthStencilState(descriptor: wireDss)
     }
 
     public func updateARFrame(_ frame: ARFrame) {
@@ -166,40 +186,7 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         }
     }
 
-    public func updateFrustums(_ transforms: [simd_float4x4]) {
-        guard let device else { return }
-        guard !transforms.isEmpty else {
-            stateLock.withLock {
-                $0.frustumBuffer = nil
-                $0.frustumVertexCount = 0
-            }
-            return
-        }
-        let w: Float = 0.020, h: Float = 0.014, d: Float = -0.038
-        let localEdges: [(SIMD3<Float>, SIMD3<Float>)] = [
-            (.zero, SIMD3(-w, h, d)), (.zero, SIMD3(w, h, d)),
-            (.zero, SIMD3(w, -h, d)), (.zero, SIMD3(-w, -h, d)),
-            (SIMD3(-w, h, d), SIMD3(w, h, d)), (SIMD3(w, h, d), SIMD3(w, -h, d)),
-            (SIMD3(w, -h, d), SIMD3(-w, -h, d)), (SIMD3(-w, -h, d), SIMD3(-w, h, d))
-        ]
-        var pts: [SIMD4<Float>] = []
-        pts.reserveCapacity(transforms.count * 16)
-        for m in transforms.suffix(60) {
-            for (a, b) in localEdges {
-                let wa = m * SIMD4<Float>(a, 1.0)
-                let wb = m * SIMD4<Float>(b, 1.0)
-                pts.append(SIMD4<Float>(wa.x, wa.y, wa.z, 1.0))
-                pts.append(SIMD4<Float>(wb.x, wb.y, wb.z, 1.0))
-            }
-        }
-        guard let buf = device.makeBuffer(bytes: pts, length: pts.count * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared) else {
-            return
-        }
-        stateLock.withLock {
-            $0.frustumBuffer = buf
-            $0.frustumVertexCount = pts.count
-        }
-    }
+    public func updateFrustums(_ transforms: [simd_float4x4]) {}
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
@@ -229,7 +216,7 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
             return
         }
 
-        // Pass 0: Zero-copy YCbCr camera background (does not touch depth buffer)
+        // Pass 0: Zero-copy YCbCr camera background
         if let cameraPSO, let depthDisabledDSS, let textureCache,
            let (yTex, cbcrTex) = makeCameraTextures(from: frame.capturedImage, cache: textureCache) {
             let disp = frame.displayTransform(for: .portrait, viewportSize: viewSize).inverted()
@@ -257,37 +244,35 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         let projMat = frame.camera.projectionMatrix(for: .portrait, viewportSize: viewSize, zNear: 0.05, zFar: 25.0)
         var meshU = MeshUniforms(viewProjection: projMat * viewMat)
 
-        // Pass 1a: Z-buffered translucent coverage fill of the single continuous adaptive mesh
+        // Pass 1: Stamp scanned 3D surface into depth buffer + stencil = 1 (color untouched)
         if let fBuf = snapshot.fillBuffer, snapshot.fillVertexCount >= 3,
-           let meshFillPSO, let depthWriteDSS {
-            enc.setRenderPipelineState(meshFillPSO)
-            enc.setDepthStencilState(depthWriteDSS)
+           let meshMaskPSO, let depthAndStencilStampDSS {
+            enc.setRenderPipelineState(meshMaskPSO)
+            enc.setDepthStencilState(depthAndStencilStampDSS)
+            enc.setStencilReferenceValue(1)
             enc.setDepthBias(0, slopeScale: 0, clamp: 0)
             enc.setVertexBuffer(fBuf, offset: 0, index: 0)
             enc.setVertexBytes(&meshU, length: MemoryLayout<MeshUniforms>.stride, index: 1)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: snapshot.fillVertexCount)
         }
 
-        // Pass 1b: Depth-biased crisp triangle wireframe edges sitting cleanly on top of the surface
+        // Pass 2: Translucent blue veil strictly over unscanned pixels (stencil == 0)
+        if let veilPSO, let stencilEqualZeroDSS {
+            enc.setRenderPipelineState(veilPSO)
+            enc.setDepthStencilState(stencilEqualZeroDSS)
+            enc.setStencilReferenceValue(0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        }
+
+        // Pass 3: Depth-occluded crisp white 3D wireframe edges on scanned real surfaces
         if let wBuf = snapshot.wireframeBuffer, snapshot.wireframeVertexCount >= 2,
-           let meshWirePSO, let depthTestReadOnlyDSS {
+           let meshWirePSO, let wireframeDepthTestDSS {
             enc.setRenderPipelineState(meshWirePSO)
-            enc.setDepthStencilState(depthTestReadOnlyDSS)
+            enc.setDepthStencilState(wireframeDepthTestDSS)
             enc.setDepthBias(-1.5, slopeScale: -1.5, clamp: 0)
             enc.setVertexBuffer(wBuf, offset: 0, index: 0)
             enc.setVertexBytes(&meshU, length: MemoryLayout<MeshUniforms>.stride, index: 1)
             enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: snapshot.wireframeVertexCount)
-        }
-
-        // Pass 2: Camera frustum trajectory lines
-        if let fBuf = snapshot.frustumBuffer, snapshot.frustumVertexCount >= 2,
-           let frustumPSO, let depthTestReadOnlyDSS {
-            enc.setRenderPipelineState(frustumPSO)
-            enc.setDepthStencilState(depthTestReadOnlyDSS)
-            enc.setDepthBias(0, slopeScale: 0, clamp: 0)
-            enc.setVertexBuffer(fBuf, offset: 0, index: 0)
-            enc.setVertexBytes(&meshU, length: MemoryLayout<MeshUniforms>.stride, index: 1)
-            enc.drawPrimitives(type: .line, vertexStart: 0, vertexCount: snapshot.frustumVertexCount)
         }
 
         enc.endEncoding()

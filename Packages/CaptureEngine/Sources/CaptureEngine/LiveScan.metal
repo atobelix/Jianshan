@@ -51,10 +51,7 @@ fragment float4 live_camera_fragment(
     return float4(clamp(float3(r, g, b), 0.0, 1.0), 1.0);
 }
 
-// MARK: - Pass 1a & 1b: Single Continuous Adaptive Subdividing Triangle Mesh
-// Vertex layout: float4(x, y, z, coverage) where coverage in [0, 1]:
-//   0.0 = coarse / needs rescan (warm translucent amber tint)
-//   1.0 = tightly fitted & subdivided (crisp theme-teal translucent surface)
+// MARK: - Pass 1 (Depth + Stencil Stamp) & Pass 3 (Occluded White Wireframe)
 
 struct MeshUniforms {
     float4x4 viewProjection;
@@ -77,26 +74,28 @@ vertex MeshVertexOut live_mesh_vertex(
     return out;
 }
 
-// Translucent triangle surface guiding user coverage:
-// Uncovered coarse areas glow softly warm so user immediately sees where to rescan;
-// Fitted refined areas turn calm translucent theme-teal hugging the real 3D object.
-fragment float4 live_mesh_fill_fragment(MeshVertexOut in [[stage_in]]) {
-    float c = smoothstep(0.05, 0.85, in.coverage);
-    float4 uncoveredColor = float4(1.00, 0.72, 0.30, 0.16);
-    float4 fittedColor    = float4(0.16, 0.86, 0.82, 0.12);
-    return mix(uncoveredColor, fittedColor, c);
+// Color write mask is disabled for Pass 1; fragment only commits Z-depth and stencil = 1.
+fragment float4 live_mesh_mask_fragment() {
+    return float4(0.0, 0.0, 0.0, 0.0);
 }
 
-// Crisp triangle wireframe edges transitioning from muted warm-amber to bright theme-teal
+// Crisp white 3D triangle wireframe hugging real scanned surfaces (occluded by Pass 1 depth)
 fragment float4 live_mesh_wireframe_fragment(MeshVertexOut in [[stage_in]]) {
-    float c = smoothstep(0.05, 0.85, in.coverage);
-    float4 uncoveredEdge = float4(1.00, 0.78, 0.42, 0.50);
-    float4 fittedEdge    = float4(0.28, 0.96, 0.90, 0.88);
-    return mix(uncoveredEdge, fittedEdge, c);
+    float alpha = mix(0.48, 0.72, smoothstep(0.05, 0.85, in.coverage));
+    return float4(0.96, 0.98, 1.0, alpha);
 }
 
-// MARK: - Pass 2: Camera Frustum Trajectory Lines
+// MARK: - Pass 2: Fullscreen Blue Unscanned Veil (drawn strictly where stencil == 0)
 
-fragment float4 live_frustum_fragment(MeshVertexOut in [[stage_in]]) {
-    return float4(0.95, 0.98, 1.0, 0.38);
+vertex float4 live_veil_vertex(uint vid [[vertex_id]]) {
+    const float2 pos[3] = {
+        float2(-1.0, -1.0),
+        float2( 3.0, -1.0),
+        float2(-1.0,  3.0)
+    };
+    return float4(pos[vid], 0.0, 1.0);
+}
+
+fragment float4 live_veil_fragment() {
+    return float4(0.16, 0.28, 0.86, 0.42);
 }
