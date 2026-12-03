@@ -106,55 +106,57 @@ public enum CaptureDatasetLoader {
     /// Decodes a keyframe image in raw sensor orientation (`CreateThumbnailWithTransform: false`)
     /// so pixel coordinates remain strictly aligned with `ARKit` `camera.intrinsics`.
     public static func decodeFrame(at url: URL, targetLongSide: Int) throws -> DecodedCaptureFrame {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-              let origW = props[kCGImagePropertyPixelWidth] as? Int,
-              let origH = props[kCGImagePropertyPixelHeight] as? Int,
-              origW > 0, origH > 0 else {
-            throw CaptureDatasetError.imageDecodeFailed(url.lastPathComponent)
-        }
+        try autoreleasepool {
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                  let origW = props[kCGImagePropertyPixelWidth] as? Int,
+                  let origH = props[kCGImagePropertyPixelHeight] as? Int,
+                  origW > 0, origH > 0 else {
+                throw CaptureDatasetError.imageDecodeFailed(url.lastPathComponent)
+            }
 
-        let thumbOpts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: false,
-            kCGImageSourceThumbnailMaxPixelSize: max(64, targetLongSide)
-        ]
-        guard let cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
-            throw CaptureDatasetError.imageDecodeFailed(url.lastPathComponent)
-        }
-        let w = cgImg.width
-        let h = cgImg.height
-        var rgba = [UInt8](repeating: 0, count: w * h * 4)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        ) else {
-            throw CaptureDatasetError.imageDecodeFailed(url.lastPathComponent)
-        }
-        ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            let thumbOpts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: false,
+                kCGImageSourceThumbnailMaxPixelSize: max(64, targetLongSide)
+            ]
+            guard let cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
+                throw CaptureDatasetError.imageDecodeFailed(url.lastPathComponent)
+            }
+            let w = cgImg.width
+            let h = cgImg.height
+            var rgba = [UInt8](repeating: 0, count: w * h * 4)
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            ) else {
+                throw CaptureDatasetError.imageDecodeFailed(url.lastPathComponent)
+            }
+            ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
 
-        var rgb = [UInt8](repeating: 0, count: w * h * 3)
-        var luma = [UInt8](repeating: 0, count: w * h)
-        for i in 0..<(w * h) {
-            let r = rgba[i * 4 + 0]
-            let g = rgba[i * 4 + 1]
-            let b = rgba[i * 4 + 2]
-            rgb[i * 3 + 0] = r
-            rgb[i * 3 + 1] = g
-            rgb[i * 3 + 2] = b
-            luma[i] = UInt8(clamping: (77 * Int(r) + 150 * Int(g) + 29 * Int(b)) >> 8)
+            var rgb = [UInt8](repeating: 0, count: w * h * 3)
+            var luma = [UInt8](repeating: 0, count: w * h)
+            for i in 0..<(w * h) {
+                let r = rgba[i * 4 + 0]
+                let g = rgba[i * 4 + 1]
+                let b = rgba[i * 4 + 2]
+                rgb[i * 3 + 0] = r
+                rgb[i * 3 + 1] = g
+                rgb[i * 3 + 2] = b
+                luma[i] = UInt8(clamping: (77 * Int(r) + 150 * Int(g) + 29 * Int(b)) >> 8)
+            }
+            return DecodedCaptureFrame(
+                rgbBytes: rgb,
+                rgbaBytes: rgba,
+                lumaBytes: luma,
+                width: w,
+                height: h,
+                origWidth: origW,
+                origHeight: origH
+            )
         }
-        return DecodedCaptureFrame(
-            rgbBytes: rgb,
-            rgbaBytes: rgba,
-            lumaBytes: luma,
-            width: w,
-            height: h,
-            origWidth: origW,
-            origHeight: origH
-        )
     }
 
     public static func scaledIntrinsics(

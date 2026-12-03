@@ -3,10 +3,12 @@ import simd
 import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
+import SplatIO
 import JianshanDomain
 import GeometryCore
 import ProjectStorage
 import ReconstructionEngine
+import RenderingEngine
 
 final class StorageAndReconstructionRegressionTests: XCTestCase {
 
@@ -69,6 +71,41 @@ final class StorageAndReconstructionRegressionTests: XCTestCase {
         XCTAssertEqual(loaded.colors[0], SIMD3<UInt8>(255, 128, 64))
         XCTAssertEqual(loaded.colors[1], SIMD3<UInt8>(10, 200, 250))
     }
+    func testPureMetalSurfaceSplatBuilderSPZRoundTripAlignsWithYUpWorld() async throws {
+        let w = 24, h = 24
+        let depths = [Float](repeating: 1.0, count: w * h)
+        let conf = [Float](repeating: 0.9, count: w * h)
+        var rgba = [UInt8](repeating: 255, count: w * h * 4)
+        for i in 0..<(w * h) {
+            rgba[i * 4 + 0] = 210
+            rgba[i * 4 + 1] = 140
+            rgba[i * 4 + 2] = 90
+        }
+        let view = PureMetalSurfaceSplatBuilder.VerifiedDepthView(
+            width: w, height: h, fx: 24, fy: 24, cx: 12, cy: 12,
+            cameraToWorld: matrix_identity_float4x4,
+            depths: depths, confidence: conf, rgba: rgba
+        )
+        let tmpSPZ = FileManager.default.temporaryDirectory
+            .appendingPathComponent("surface_splats_\(UUID().uuidString).spz")
+        defer { try? FileManager.default.removeItem(at: tmpSPZ) }
+
+        let count = try await PureMetalSurfaceSplatBuilder.buildAndWriteSPZ(
+            views: [view], voxelSizeMeters: 0.01, maxSplats: 1000, to: tmpSPZ
+        )
+        XCTAssertGreaterThan(count, 20)
+
+        let reader = try AutodetectSceneReader(tmpSPZ)
+        let rawPoints = try await reader.readAll()
+        XCTAssertEqual(rawPoints.count, count)
+
+        let aligned = GaussianViewportController.unturnAboutZToYUp(rawPoints)
+        // All points lie on the z = -1.0 plane in ARKit Y-up world coordinates
+        for pt in aligned {
+            XCTAssertEqual(pt.position.z, -1.0, accuracy: 0.015)
+        }
+    }
+
     func testMeshPostProcessorPrunesFloatingShardsAndPreservesMainSurface() {
         // Main 5x5 connected grid (32 triangles) + 1 disconnected 1-triangle floating shard
         var verts: [[Double]] = []

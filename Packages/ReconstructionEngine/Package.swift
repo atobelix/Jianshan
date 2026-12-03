@@ -14,7 +14,8 @@ let package = Package(
         .package(path: "../ProjectStorage"),
         .package(path: "../SpatialFusionCore"),
         .package(path: "../GeometryCore"),
-        .package(path: "../GaussianEngine")
+        .package(path: "../GaussianEngine"),
+        .package(path: "../../Vendor/MetalSplatter")
     ],
     targets: [
         .target(
@@ -24,7 +25,8 @@ let package = Package(
                 "ProjectStorage",
                 "SpatialFusionCore",
                 "GeometryCore",
-                "GaussianEngine"
+                "GaussianEngine",
+                .product(name: "SplatIO", package: "MetalSplatter")
             ],
             path: "Sources/ReconstructionEngine",
             cSettings: [

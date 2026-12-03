@@ -64,7 +64,6 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
     private let pointTracker = FeaturePointTracker(minObservations: 3, maxStdDevMeters: 0.06)
     private let tagDetector: any FiducialTargetDetector = VisionAprilTagDetector()
     private var liveMVS: LiveMVSPreviewEngine?
-    private let liveCIContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
     private let motionManager = CMMotionManager()
     private let impactCapture = UIImpactFeedbackGenerator(style: .light)
     private let impactWarning = UIImpactFeedbackGenerator(style: .medium)
@@ -144,17 +143,17 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         }
         pointTracker.reset()
         if liveMVS == nil {
-            liveMVS = LiveMVSPreviewEngine(maxBacklog: 2) { [weak self] meshData in
+            liveMVS = LiveMVSPreviewEngine(maxBacklog: 1) { [weak self] meshData in
                 guard let self else { return }
                 self.withState {
-                    self.activeLiveChunks = meshData.activeLeafCount
+                    self.activeLiveChunks = meshData.activeChunkCount
                 }
-                self.liveMetalView?.updateAdaptiveMesh(meshData)
+                self.liveMetalView?.updateLiveMesh(meshData)
             }
         }
         liveMVS?.reset()
         Task { @MainActor [weak self] in
-            self?.liveMetalView?.updateAdaptiveMesh(nil)
+            self?.liveMetalView?.updateLiveMesh(nil)
             self?.liveMetalView?.updateFrustums([])
         }
 
@@ -311,14 +310,10 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             }
         }
 
-        // Only run live mesh fitting, dense MVS, and AprilTag detection once recording starts
+        // Only run real 3D volumetric MVS/LiDAR mesh fusion and AprilTag detection once recording starts
         if tick.recording {
-            if tick.count % 6 == 0 {
-                let rawPts = frame.rawFeaturePoints?.points ?? []
-                liveMVS?.submitARKitPoints(points: rawPts, cameraTransform: frame.camera.transform)
-            }
             if !tick.depthBusy && shouldTriggerLiveDepth(current: frame.camera.transform, last: tick.lastDepthT, lastTime: tick.lastDepthTime) {
-                scheduleLiveDepthFusion(frame: frame, gravity: tick.gravity)
+                scheduleLiveDepthFusion(frame: frame)
             }
             if tick.count % 20 == 0, !tick.detecting {
                 detectAprilTags(in: frame)
@@ -346,49 +341,90 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
         return elapsed >= 0.65
     }
 
-    private func scheduleLiveDepthFusion(frame: ARFrame, gravity: SIMD3<Float>) {
+    private func scheduleLiveDepthFusion(frame: ARFrame) {
         withState {
             self.isInferringDepth = true
             self.lastDepthTransform = frame.camera.transform
             self.lastDepthTime = Date()
         }
+        defer { withState { self.isInferringDepth = false } }
 
         let camTransform = frame.camera.transform
         let kMat = frame.camera.intrinsics
         let imgW = CVPixelBufferGetWidth(frame.capturedImage)
         let imgH = CVPixelBufferGetHeight(frame.capturedImage)
+        guard imgW > 16, imgH > 16 else { return }
 
-        // Downscale camera frame to ~256px long side for crisp Pure-Metal MVS (A12+)
-        let rawCI = CIImage(cvPixelBuffer: frame.capturedImage)
-        let scale = min(1.0, 256.0 / Double(max(imgW, imgH, 1)))
-        let scaledCI = scale < 0.99 ? rawCI.transformed(by: CGAffineTransform(scaleX: scale, y: scale)) : rawCI
-        guard let cgImg = liveCIContext.createCGImage(scaledCI, from: scaledCI.extent) else {
-            withState { self.isInferringDepth = false }
-            return
+        // Path A: Direct hardware LiDAR depth when available (Pro models)
+        if let sceneDepth = frame.smoothedSceneDepth ?? frame.sceneDepth {
+            let dBuf = sceneDepth.depthMap
+            let dw = CVPixelBufferGetWidth(dBuf)
+            let dh = CVPixelBufferGetHeight(dBuf)
+            CVPixelBufferLockBaseAddress(dBuf, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(dBuf, .readOnly) }
+            if let base = CVPixelBufferGetBaseAddress(dBuf) {
+                let rowFloats = CVPixelBufferGetBytesPerRow(dBuf) / MemoryLayout<Float>.stride
+                let ptr = base.assumingMemoryBound(to: Float.self)
+                var depths = [Float](repeating: 0, count: dw * dh)
+                for y in 0..<dh {
+                    let srcRow = y * rowFloats
+                    let dstRow = y * dw
+                    for x in 0..<dw { depths[dstRow + x] = ptr[srcRow + x] }
+                }
+                var conf = [Float](repeating: 0.9, count: dw * dh)
+                if let cBuf = sceneDepth.confidenceMap {
+                    CVPixelBufferLockBaseAddress(cBuf, .readOnly)
+                    defer { CVPixelBufferUnlockBaseAddress(cBuf, .readOnly) }
+                    if let cBase = CVPixelBufferGetBaseAddress(cBuf) {
+                        let cStride = CVPixelBufferGetBytesPerRow(cBuf)
+                        let cPtr = cBase.assumingMemoryBound(to: UInt8.self)
+                        for y in 0..<dh {
+                            for x in 0..<dw {
+                                let level = cPtr[y * cStride + x]
+                                conf[y * dw + x] = level >= 2 ? 1.0 : (level == 1 ? 0.55 : 0.0)
+                            }
+                        }
+                    }
+                }
+                let sx = Float(dw) / Float(imgW)
+                let sy = Float(dh) / Float(imgH)
+                liveMVS?.submitLiDARDepth(
+                    depths: depths, confidence: conf, width: dw, height: dh,
+                    fx: kMat.columns.0.x * sx, fy: kMat.columns.1.y * sy,
+                    cx: kMat.columns.2.x * sx, cy: kMat.columns.2.y * sy,
+                    cameraToWorld: camTransform
+                )
+                return
+            }
         }
-        let w = cgImg.width
-        let h = cgImg.height
-        var rgba = [UInt8](repeating: 0, count: w * h * 4)
-        let ok = CGContext(
-            data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        )?.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h)) != nil
-        guard ok else {
-            withState { self.isInferringDepth = false }
-            return
-        }
+
+        // Path B: Zero-allocation direct Y-plane downsample (~256px long side, <0.2ms on ARSession thread)
+        let pixelBuffer = frame.capturedImage
+        guard CVPixelBufferGetPlaneCount(pixelBuffer) >= 1 else { return }
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return }
+        let yW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let yH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        let yStride = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
+        let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
+
+        let scale = min(1.0, 256.0 / Double(max(yW, yH, 1)))
+        let w = max(32, Int((Double(yW) * scale).rounded()))
+        let h = max(32, Int((Double(yH) * scale).rounded()))
         var luma = [UInt8](repeating: 0, count: w * h)
-        for i in 0..<(w * h) {
-            let r = Int(rgba[i * 4 + 0])
-            let g = Int(rgba[i * 4 + 1])
-            let b = Int(rgba[i * 4 + 2])
-            luma[i] = UInt8(clamping: (77 * r + 150 * g + 29 * b) >> 8)
+        for dy in 0..<h {
+            let sy = min(yH - 1, (dy * yH) / h)
+            let srcRow = sy * yStride
+            let dstRow = dy * w
+            for dx in 0..<w {
+                let sx = min(yW - 1, (dx * yW) / w)
+                luma[dstRow + dx] = yPtr[srcRow + sx]
+            }
         }
-        let sx = Float(w) / Float(max(imgW, 1))
-        let sy = Float(h) / Float(max(imgH, 1))
-        liveMVS?.submit(
-            rgba: rgba,
+        let sx = Float(w) / Float(imgW)
+        let sy = Float(h) / Float(imgH)
+        liveMVS?.submitPureVisionFrame(
             luma: luma,
             width: w,
             height: h,
@@ -398,7 +434,6 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
             cy: kMat.columns.2.y * sy,
             cameraToWorld: camTransform
         )
-        withState { self.isInferringDepth = false }
     }
 
     private func detectAprilTags(in frame: ARFrame) {

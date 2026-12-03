@@ -157,10 +157,10 @@ public actor TSDFFusionEngine {
             worldToCam: frame.worldToCam,
             intrinsics: SIMD4<Float>(frame.fx, frame.fy, frame.cx, frame.cy),
             voxelSize: store.voxelSize,
-            sigmaBase: 0.015,
-            sigmaLin: frame.isLiDAR ? 0.008 : 0.035,
-            sigmaQuad: frame.isLiDAR ? 0.002 : 0.015,
-            carveWeightScale: frame.isLiDAR ? 1.0 : 0.30,
+            sigmaBase: 0.012,
+            sigmaLin: frame.isLiDAR ? 0.008 : 0.018,
+            sigmaQuad: frame.isLiDAR ? 0.002 : 0.006,
+            carveWeightScale: frame.isLiDAR ? 1.0 : 0.45,
             frameBaseWeight: frameBaseWeight,
             depthSize: SIMD2<UInt32>(UInt32(frame.width), UInt32(frame.height)),
             hasRGB: hasRGB
@@ -198,10 +198,10 @@ public actor TSDFFusionEngine {
     ) {
         let w = frame.width, h = frame.height
         let vSize = store.voxelSize
-        let sigmaBase: Float = 0.015
-        let sigmaLin: Float = frame.isLiDAR ? 0.008 : 0.035
-        let sigmaQuad: Float = frame.isLiDAR ? 0.002 : 0.015
-        let carveScale: Float = frame.isLiDAR ? 1.0 : 0.30
+        let sigmaBase: Float = 0.012
+        let sigmaLin: Float = frame.isLiDAR ? 0.008 : 0.018
+        let sigmaQuad: Float = frame.isLiDAR ? 0.002 : 0.006
+        let carveScale: Float = frame.isLiDAR ? 1.0 : 0.45
         let hasRGB = frame.rgbBytes.count >= w * h * 4
 
         store.withMutableVoxelPointer { poolPtr in

@@ -141,7 +141,7 @@ public final class LiveScanMetalView: MTKView, MTKViewDelegate {
         stateLock.withLock { $0.isScanningActive = active }
     }
 
-    public func updateAdaptiveMesh(_ data: AdaptiveSurfaceMesh.MeshRenderData?) {
+    public func updateLiveMesh(_ data: LiveMeshRenderData?) {
         guard let device else { return }
         guard let data, !data.fillVertices.isEmpty, !data.edgeVertices.isEmpty else {
             stateLock.withLock {

@@ -207,8 +207,8 @@ kernel void mvs_wta_depth(
         }
     }
 
-    // Reject unmatched / high-cost pixels (> 15.5 Hamming out of 25)
-    if (bestC > 3968u || bestK == 0u || bestK + 1u >= K) {
+    // Reject unmatched / high-cost pixels (> 9.0 Hamming out of 25; random noise averages 12.5)
+    if (bestC > 2304u || bestK == 0u || bestK + 1u >= K) {
         depthOut[pixIdx] = 0.0f;
         confOut[pixIdx] = 0.0f;
         return;
@@ -224,7 +224,7 @@ kernel void mvs_wta_depth(
 
     float bestF = max(float(bestC), 1.0f);
     float ratio = (float(secondC) - float(bestC)) / bestF;
-    if (ratio < 0.045f) {
+    if (ratio < 0.07f) {
         depthOut[pixIdx] = 0.0f;
         confOut[pixIdx] = 0.0f;
         return;
