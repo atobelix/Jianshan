@@ -3,6 +3,43 @@ import CoreGraphics
 import simd
 import SpatialFusionCore
 
+/// Immutable, Sendable projection snapshot for thread-safe 2D screen-space overlay rendering.
+public struct ViewportProjectionSnapshot: Sendable {
+    public let inverseViewMatrix: simd_float4x4
+    public let fovYRadians: Float
+    public let nearPlane: Float
+    public let centerOffset: SIMD3<Float>
+
+    public init(
+        inverseViewMatrix: simd_float4x4,
+        fovYRadians: Float,
+        nearPlane: Float,
+        centerOffset: SIMD3<Float>
+    ) {
+        self.inverseViewMatrix = inverseViewMatrix
+        self.fovYRadians = fovYRadians
+        self.nearPlane = nearPlane
+        self.centerOffset = centerOffset
+    }
+
+    public func projectLocalPoint(_ localPoint: [Double], in viewportSize: CGSize) -> CGPoint? {
+        guard localPoint.count == 3, viewportSize.width > 1, viewportSize.height > 1 else { return nil }
+        let p = SIMD3<Float>(Float(localPoint[0]), Float(localPoint[1]), Float(localPoint[2])) - centerOffset
+        let camH = inverseViewMatrix * SIMD4<Float>(p.x, p.y, p.z, 1.0)
+        let z = -camH.z
+        guard z > nearPlane * 0.5 else { return nil }
+        let tanHalf = tan(fovYRadians * 0.5)
+        let aspect = max(Float(viewportSize.width / viewportSize.height), 0.2)
+        let nx = camH.x / (z * tanHalf * aspect)
+        let ny = camH.y / (z * tanHalf)
+        guard nx.isFinite, ny.isFinite else { return nil }
+        return CGPoint(
+            x: CGFloat((nx + 1.0) * 0.5) * viewportSize.width,
+            y: CGFloat((1.0 - ny) * 0.5) * viewportSize.height
+        )
+    }
+}
+
 /// Surface-snapping orbit camera controller (RFC v2.0 §5.5.1, Review Item H):
 /// - `@MainActor`-isolated to match RealityKit/UIKit gesture & display-link threading.
 /// - Keeps the 3D model fixed at scale = 1 (zero scale pollution on raycasts/measurements).

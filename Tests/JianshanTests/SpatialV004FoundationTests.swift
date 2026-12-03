@@ -62,8 +62,8 @@ final class SpatialV004FoundationTests: XCTestCase {
 
         XCTAssertEqual(cfg4.maxGaussians, 120_000)
         XCTAssertEqual(cfg4.trainingLongSidePx, 720)
-        XCTAssertEqual(cfg6.maxGaussians, 250_000)
-        XCTAssertEqual(cfg6.targetIterations, 1800)
+        XCTAssertEqual(cfg6.maxGaussians, 220_000)
+        XCTAssertEqual(cfg6.targetIterations, 1200)
         XCTAssertEqual(cfg8.maxGaussians, 350_000)
         XCTAssertTrue(cfg8.enableGOFGeometryReg)
         XCTAssertTrue(cfg8.enablePPISPExposureComp)

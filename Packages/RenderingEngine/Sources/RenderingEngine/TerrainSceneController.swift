@@ -29,7 +29,7 @@ public final class TerrainSceneController {
     public private(set) var activeViewportSize: CGSize = CGSize(width: 390, height: 844)
 
     public let orbitCamera = OrbitCameraController()
-    public var onCameraChanged: (() -> Void)?
+    public var onCameraChanged: (@MainActor () -> Void)?
 
     private let cameraAnchor = AnchorEntity(world: .zero)
     private let perspectiveCamera = PerspectiveCamera()
@@ -67,11 +67,17 @@ public final class TerrainSceneController {
         activeViewportSize = size
     }
 
+    public func projectionSnapshot() -> ViewportProjectionSnapshot {
+        ViewportProjectionSnapshot(
+            inverseViewMatrix: orbitCamera.inverseSceneTransformMatrix,
+            fovYRadians: orbitCamera.fovYRadians,
+            nearPlane: orbitCamera.dynamicClipPlanes.near,
+            centerOffset: meshCenterOffset
+        )
+    }
+
     public func projectLocalPointToScreen(_ localPoint: [Double], in viewportSize: CGSize? = nil) -> CGPoint? {
-        guard localPoint.count == 3 else { return nil }
-        let size = viewportSize ?? activeViewportSize
-        let p = SIMD3<Float>(Float(localPoint[0]), Float(localPoint[1]), Float(localPoint[2])) - meshCenterOffset
-        return orbitCamera.projectToScreen(point: p, viewportSize: size)
+        projectionSnapshot().projectLocalPoint(localPoint, in: viewportSize ?? activeViewportSize)
     }
 
     public func attach(to view: ARView) {
@@ -676,7 +682,7 @@ public final class TerrainSceneController {
               ) else {
             return nil
         }
-        return try? TextureResource.generate(from: cgImage, options: .init(semantic: .color))
+        return try? TextureResource(image: cgImage, options: .init(semantic: .color))
     }
 }
 

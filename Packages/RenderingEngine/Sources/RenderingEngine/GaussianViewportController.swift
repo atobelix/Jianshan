@@ -20,9 +20,9 @@ public final class GaussianViewportController: NSObject, MTKViewDelegate {
     private let device: MTLDevice?
     private let commandQueue: MTLCommandQueue?
     private let orbitCamera: OrbitCameraController
-    private let centerOffsetProvider: () -> SIMD3<Float>
-    private let onBoundsReady: ((SIMD3<Float>, Float) -> Void)?
-    private let onViewportSizeChanged: ((CGSize) -> Void)?
+    private let centerOffsetProvider: @MainActor () -> SIMD3<Float>
+    private let onBoundsReady: (@MainActor (SIMD3<Float>, Float) -> Void)?
+    private let onViewportSizeChanged: (@MainActor (CGSize) -> Void)?
 
     private var renderer: SplatRenderer?
     private weak var mtkView: MTKView?
@@ -31,15 +31,15 @@ public final class GaussianViewportController: NSObject, MTKViewDelegate {
     private var loadTask: Task<Void, Never>?
 
     public init(
-        orbitCamera: OrbitCameraController = OrbitCameraController(),
-        centerOffsetProvider: @escaping () -> SIMD3<Float> = { .zero },
-        onBoundsReady: ((SIMD3<Float>, Float) -> Void)? = nil,
-        onViewportSizeChanged: ((CGSize) -> Void)? = nil
+        orbitCamera: OrbitCameraController? = nil,
+        centerOffsetProvider: @escaping @MainActor () -> SIMD3<Float> = { .zero },
+        onBoundsReady: (@MainActor (SIMD3<Float>, Float) -> Void)? = nil,
+        onViewportSizeChanged: (@MainActor (CGSize) -> Void)? = nil
     ) {
         let dev = MTLCreateSystemDefaultDevice()
         self.device = dev
         self.commandQueue = dev?.makeCommandQueue()
-        self.orbitCamera = orbitCamera
+        self.orbitCamera = orbitCamera ?? OrbitCameraController()
         self.centerOffsetProvider = centerOffsetProvider
         self.onBoundsReady = onBoundsReady
         self.onViewportSizeChanged = onViewportSizeChanged

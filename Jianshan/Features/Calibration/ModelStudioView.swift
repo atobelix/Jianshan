@@ -179,17 +179,24 @@ public struct ModelStudioView: View {
 
     private var measurementOverlay: some View {
         let _ = viewModel.cameraRevision
+        let snapshot = viewModel.sceneController.projectionSnapshot()
+        let startPt = viewModel.measureStartPoint
+        let endPt = viewModel.measureEndPoint
+        let scalePts = viewModel.scaleBarPoints
+        let gcpPins: [([Double], Bool)] = (viewModel.hasGaussianSplat && viewModel.renderMode == .realColor)
+            ? viewModel.calibration.controlPoints.map { ($0.localPosition, $0.isOutlier) }
+            : []
+
         return Canvas { ctx, size in
-            let scene = viewModel.sceneController
             func drawPin(_ pt: CGPoint, fill: Color, radius: CGFloat = 6) {
                 let rect = CGRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2)
                 ctx.fill(Path(ellipseIn: rect), with: .color(fill))
                 ctx.stroke(Path(ellipseIn: rect), with: .color(.white), lineWidth: 2)
             }
-            if let start = viewModel.measureStartPoint,
-               let pA = scene.projectLocalPointToScreen(start, in: size) {
-                if let end = viewModel.measureEndPoint,
-                   let pB = scene.projectLocalPointToScreen(end, in: size) {
+            if let start = startPt,
+               let pA = snapshot.projectLocalPoint(start, in: size) {
+                if let end = endPt,
+                   let pB = snapshot.projectLocalPoint(end, in: size) {
                     var line = Path()
                     line.move(to: pA)
                     line.addLine(to: pB)
@@ -198,16 +205,14 @@ public struct ModelStudioView: View {
                 }
                 drawPin(pA, fill: .teal)
             }
-            for pt in viewModel.scaleBarPoints {
-                if let sp = scene.projectLocalPointToScreen(pt, in: size) {
+            for pt in scalePts {
+                if let sp = snapshot.projectLocalPoint(pt, in: size) {
                     drawPin(sp, fill: .orange)
                 }
             }
-            if viewModel.hasGaussianSplat && viewModel.renderMode == .realColor {
-                for gcp in viewModel.calibration.controlPoints {
-                    if let sp = scene.projectLocalPointToScreen(gcp.localPosition, in: size) {
-                        drawPin(sp, fill: gcp.isOutlier ? .red : .teal, radius: 5)
-                    }
+            for (localPos, isOutlier) in gcpPins {
+                if let sp = snapshot.projectLocalPoint(localPos, in: size) {
+                    drawPin(sp, fill: isOutlier ? .red : .teal, radius: 5)
                 }
             }
         }
