@@ -106,7 +106,7 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
             features.append(feat)
 
             if i % 4 == 0 {
-                await Task.yield()
+                try Task.checkCancellation()
                 let frac = 0.05 + 0.35 * Double(i + 1) / Double(selected.count)
                 progress(frac, "特征提取 \(i + 1)/\(selected.count)...")
             }
@@ -151,19 +151,22 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
         }
 
         // Epipolar-guided small-batch matching (16 pairs per GPU flush) prevents Metal watchdog hang
-        let batchPairs = pairs.map { (a, b) in
-            let fMat = fundamentalMatrix(
-                vmA: initialViewmats[a], kA: scaledIntrinsics[a],
-                vmB: initialViewmats[b], kB: scaledIntrinsics[b]
-            )
-            let guide = fMat.map { ORBPipeline.EpipolarGuide(fundamentalAB: $0, bandPx: 36.0) }
-            return (a: features[a], b: features[b], epipolar: guide)
-        }
         let batchSize = 16
-        for start in stride(from: 0, to: batchPairs.count, by: batchSize) {
-            await Task.yield()
-            let end = min(batchPairs.count, start + batchSize)
-            let subMatches = ORBPipeline.matchBatch(Array(batchPairs[start..<end]), loweRatio: 0.80, pairsPerEval: batchSize)
+        for start in stride(from: 0, to: pairs.count, by: batchSize) {
+            try Task.checkCancellation()
+            let end = min(pairs.count, start + batchSize)
+            var subPairs: [(a: ORBPipeline.FrameFeatures, b: ORBPipeline.FrameFeatures, epipolar: ORBPipeline.EpipolarGuide?)] = []
+            subPairs.reserveCapacity(end - start)
+            for idx in start..<end {
+                let (a, b) = pairs[idx]
+                let fMat = fundamentalMatrix(
+                    vmA: initialViewmats[a], kA: scaledIntrinsics[a],
+                    vmB: initialViewmats[b], kB: scaledIntrinsics[b]
+                )
+                let guide = fMat.map { ORBPipeline.EpipolarGuide(fundamentalAB: $0, bandPx: 36.0) }
+                subPairs.append((a: features[a], b: features[b], epipolar: guide))
+            }
+            let subMatches = ORBPipeline.matchBatch(subPairs, loweRatio: 0.80, pairsPerEval: batchSize)
             for (offset, matches) in subMatches.enumerated() {
                 let (a, b) = pairs[start + offset]
                 for m in matches where m.distance <= 56 {
@@ -172,8 +175,8 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
                     if ra != rb { parent[rb] = ra }
                 }
             }
-            let frac = 0.45 + 0.20 * Double(end) / Double(max(1, batchPairs.count))
-            progress(frac, "特征匹配 \(end)/\(batchPairs.count)...")
+            let frac = 0.45 + 0.20 * Double(end) / Double(max(1, pairs.count))
+            progress(frac, "特征匹配 \(end)/\(pairs.count)...")
         }
         MLX.Memory.clearCache()
 
