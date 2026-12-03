@@ -52,7 +52,6 @@ public final class AppConfiguration {
     public var cloudCOLMAPEndpoint: String = ""
     public var defaultCRS: CoordinateReferenceSystem = .cgcs2000GaussKruger3(zone: 39)
     public var defaultContourIntervalMeters: Float = 0.5
-    public var featureFlags: JianshanFeatureFlags = .v010Default
 
     public init() {
         let defaults = UserDefaults.standard

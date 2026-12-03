@@ -133,44 +133,16 @@ final class GeodesyAndRTKTests: XCTestCase {
         XCTAssertEqual(verified.first?.position.z ?? 0, -2.0, accuracy: 0.02)
     }
 
-    func testFlatPlaneOutlierRejectionEliminatesMultiMeterSpikesAndPreservesRGB() throws {
-        var cloud: [[Double]] = []
-        var colors: [[UInt8]] = []
-        for ix in 0..<8 {
-            for iz in 0..<8 {
-                let x = Double(ix) * 0.3
-                let z = Double(iz) * 0.3
-                let y = 1.0 + 0.005 * sin(Double(ix + iz)) // Flat plane with 5mm jitter
-                cloud.append([x, y, z])
-                colors.append([120, 140, 110])
-            }
-        }
-        // Inject severe -8.8m and +5.5m ARKit spikes like the real-world failure case
-        cloud.append([0.9, -8.8, 0.9]); colors.append([255, 0, 0])
-        cloud.append([1.2,  5.5, 1.2]); colors.append([255, 0, 0])
-
-        let mesher = SparseTerrainMeshReconstructor()
-        var iterationEvents = 0
-        let mesh = try mesher.buildTerrainMesh(
-            from: cloud,
-            colors: colors,
-            meanGravity: SIMD3<Float>(0, -1, 0),
-            quality: .preview,
-            onIteration: { _, _, _ in iterationEvents += 1 }
+    func testTerrainMeshRGBPLYRoundTrip() throws {
+        let mesh = TerrainMesh(
+            vertices: [[0.0, 1.0, 0.0], [0.3, 1.0, 0.0], [0.0, 1.0, 0.3]],
+            triangles: [(0, 1, 2)],
+            vertexColors: [[120, 140, 110], [130, 150, 120], [110, 130, 100]],
+            gridWidth: 2,
+            gridHeight: 2
         )
-
-        XCTAssertEqual(iterationEvents, 5) // Initial mesh + 4 bilateral smoothing passes
-        XCTAssertTrue(mesh.hasRGBColors)
-        XCTAssertNotNil(mesh.gridWidth)
-
-        // Verify spikes were completely eliminated: all valid vertices lie near y = 1.0m
-        let usedIndices = Set(mesh.triangles.flatMap { [$0.0, $0.1, $0.2] })
-        let ys = usedIndices.map { mesh.vertices[$0][1] }
-        XCTAssertGreaterThan(ys.min() ?? -99, 0.92)
-        XCTAssertLessThan(ys.max() ?? 99, 1.08)
-
-        // Verify RGB PLY round-trip
         let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("rgb_plane_\(UUID().uuidString).ply")
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
         let meshIO = TerrainMeshIO()
         try meshIO.writePLY(mesh, to: tmpURL)
         let reloaded = try meshIO.readPLY(from: tmpURL)

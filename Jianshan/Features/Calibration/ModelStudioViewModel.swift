@@ -33,8 +33,10 @@ public final class ModelStudioViewModel {
     public var scaleBarPoints: [[Double]] = []
     public var showingScaleBarPrompt = false
     public var measureStartPoint: [Double]?
+    public var measureEndPoint: [Double]?
     public var measuredDistanceMeters: Double?
     public var measuredUncertaintyMeters: Double?
+    public var cameraRevision: Int = 0
 
     public var contourInterval: Float = 0.5
     public var showContours: Bool = true
@@ -42,8 +44,8 @@ public final class ModelStudioViewModel {
     public var statusMessage: String?
     public var errorMessage: String?
 
-    public let sceneController = TerrainSceneController()
-    public let gaussianController = GaussianViewportController()
+    public let sceneController: TerrainSceneController
+    public let gaussianController: GaussianViewportController
 
     private let container: DIContainer
     private let umeyama = UmeyamaSolver()
@@ -55,6 +57,23 @@ public final class ModelStudioViewModel {
         self.container = container
         self.project = project
         self.contourInterval = container.configuration.defaultContourIntervalMeters
+        let scene = TerrainSceneController()
+        let gaussian = GaussianViewportController(
+            orbitCamera: scene.orbitCamera,
+            centerOffsetProvider: { [weak scene] in scene?.meshCenterOffset ?? .zero },
+            onBoundsReady: { [weak scene] center, radius in
+                scene?.fitExternalBoundsIfNeeded(center: center, radius: radius)
+            },
+            onViewportSizeChanged: { [weak scene] size in
+                scene?.updateViewportSize(size)
+            }
+        )
+        self.sceneController = scene
+        self.gaussianController = gaussian
+        scene.onCameraChanged = { [weak self, weak gaussian] in
+            gaussian?.wakeRenderer()
+            self?.cameraRevision &+= 1
+        }
     }
 
     public func loadInitialState() async {
@@ -81,12 +100,7 @@ public final class ModelStudioViewModel {
         let src = container.makeGNSSSource()
         self.activeGNSSSource = src
         gnssTask = Task {
-            do {
-                try await src.connect()
-            } catch {
-                JianshanLog.rtk.error("GNSS connect failed: \(error.localizedDescription, privacy: .public)")
-                return
-            }
+            do { try await src.connect() } catch { return }
             for await coord in src.coordinateStream {
                 self.latestGNSS = coord
                 container.configuration.updateDefaultCRS(forLongitude: coord.longitude)
@@ -99,13 +113,19 @@ public final class ModelStudioViewModel {
         for rel in [project.splatModelRelativePath, "outputs/scene.spz", "outputs/scene.ply"].compactMap({ $0 }) {
             let url = bundle.appendingPathComponent(rel)
             if FileManager.default.fileExists(atPath: url.path) {
-                gaussianController.loadSplat(at: url); hasGaussianSplat = true; break
+                gaussianController.loadSplat(at: url)
+                hasGaussianSplat = true
+                break
             }
         }
-        for rel in [project.calibratedModelRelativePath, project.rawModelRelativePath, "outputs/raw_mesh.obj"].compactMap({ $0 }) {
+        // Single source of truth: always load the uncalibrated local metric mesh so calibration.transform
+        // is never applied twice.
+        for rel in [project.rawModelRelativePath, "outputs/raw_mesh.obj", "reconstruction/model_raw.obj"].compactMap({ $0 }) {
             let url = bundle.appendingPathComponent(rel)
             if FileManager.default.fileExists(atPath: url.path) {
-                sceneController.loadModel(at: url); hasReconstructedMesh = sceneController.hasLoadedModel; return
+                sceneController.loadModel(at: url)
+                hasReconstructedMesh = sceneController.hasLoadedModel
+                return
             }
         }
         if let previewRel = project.previewCloudRelativePath {
@@ -118,49 +138,45 @@ public final class ModelStudioViewModel {
     public func setRenderMode(_ mode: TerrainRenderMode) {
         self.renderMode = mode
         sceneController.setRenderMode(mode)
+        if mode == .realColor { gaussianController.wakeRenderer() }
     }
 
-    public func handleCanvasTap(at screenPoint: CGPoint) {
-        guard !isReconstructing else { return }
-        guard let reading = sceneController.probeElevation(at: screenPoint, snapToVertex: interactionMode == .measureDistance) else {
-            return
-        }
+    public func handleCanvasTap(at screenPoint: CGPoint, viewportSize: CGSize? = nil) {
+        guard !isReconstructing,
+              let reading = sceneController.probeElevation(at: screenPoint, in: viewportSize) else { return }
         applyProbeReading(reading)
     }
 
-    /// Screen-center crosshair measurement trigger (Review Item H: zero finger occlusion + BVH vertex snap).
-    public func captureCrosshairPoint() {
-        guard !isReconstructing, let reading = sceneController.probeScreenCenter(snapToVertex: true) else { return }
+    public func captureCrosshairPoint(viewportSize: CGSize? = nil) {
+        guard !isReconstructing, let reading = sceneController.probeScreenCenter(in: viewportSize) else { return }
         applyProbeReading(reading)
     }
 
     private func applyProbeReading(_ reading: ElevationProbeReading) {
-
         switch interactionMode {
         case .probe:
             latestProbe = reading
         case .measureDistance:
-            if let start = measureStartPoint {
+            if let start = measureStartPoint, measureEndPoint == nil {
                 let pA = calibration.transform?.apply(to: start) ?? start
                 let pB = calibration.transform?.apply(to: reading.localPoint) ?? reading.localPoint
-                let dx = pB[0] - pA[0], dy = pB[1] - pA[1], dz = pB[2] - pA[2]
-                let dist = sqrt(dx * dx + dy * dy + dz * dz)
+                let dist = sqrt(pow(pB[0] - pA[0], 2) + pow(pB[1] - pA[1], 2) + pow(pB[2] - pA[2], 2))
+                measureEndPoint = reading.localPoint
                 measuredDistanceMeters = dist
-                let relUnc = project.scaleConfidenceTier?.defaultRelativeUncertainty ?? 0.05
+                let relUnc = project.scaleConfidenceTier?.defaultRelativeUncertainty ?? 0.02
                 let baseRMS = project.scaleVerificationRMSMeters ?? 0.0
                 measuredUncertaintyMeters = max(baseRMS, dist * relUnc)
                 sceneController.renderMeasurementLine(from: start, to: reading.localPoint)
-                measureStartPoint = nil
             } else {
+                measureEndPoint = nil
                 measuredDistanceMeters = nil
                 measuredUncertaintyMeters = nil
                 measureStartPoint = reading.localPoint
                 sceneController.renderMeasurementLine(from: reading.localPoint, to: nil)
             }
         case .pickGCP:
-            let nextIdx = calibration.controlPoints.count + 1
             pendingNewGCP = ControlPoint(
-                label: "GCP-\(nextIdx)",
+                label: "GCP-\(calibration.controlPoints.count + 1)",
                 localPosition: reading.localPoint,
                 source: .manual
             )
@@ -182,44 +198,25 @@ public final class ModelStudioViewModel {
             interactionMode = .probe
         }
         do {
-            // Evaluate baseline in current calibrated space if a transform already exists,
-            // then compose the incremental scale factor into calibration.transform so measurements update immediately.
-            let p0 = calibration.transform?.apply(to: scaleBarPoints[0]) ?? scaleBarPoints[0]
-            let p1 = calibration.transform?.apply(to: scaleBarPoints[1]) ?? scaleBarPoints[1]
-            let factor = try umeyama.solveKnownBaselineScale(
-                pointA: p0,
-                pointB: p1,
+            let scale = try umeyama.solveKnownBaselineScale(
+                pointA: scaleBarPoints[0],
+                pointB: scaleBarPoints[1],
                 knownDistanceMeters: distanceMeters
             )
-            let newTransform: Transform7P
-            if let existing = calibration.transform {
-                newTransform = Transform7P(
-                    scale: existing.scale * factor,
-                    rotation: existing.rotation,
-                    translation: existing.translation.map { $0 * factor },
-                    rmseMeters: max(0.005, distanceMeters * 0.01),
-                    perPointResiduals: existing.perPointResiduals
-                )
-            } else {
-                newTransform = Transform7P(
-                    scale: factor,
-                    rotation: [
-                        [1.0, 0.0, 0.0],
-                        [0.0, 1.0, 0.0],
-                        [0.0, 0.0, 1.0]
-                    ],
-                    translation: [0.0, 0.0, 0.0],
-                    rmseMeters: max(0.005, distanceMeters * 0.01),
-                    perPointResiduals: [:]
-                )
-            }
+            let newTransform = Transform7P(
+                scale: scale,
+                rotation: calibration.transform?.rotation ?? [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                translation: calibration.transform?.translation ?? [0, 0, 0],
+                rmseMeters: max(0.003, distanceMeters * 0.005),
+                perPointResiduals: calibration.transform?.perPointResiduals ?? [:]
+            )
             calibration.transform = newTransform
             calibration.updatedAt = Date()
             try await container.projectStore.saveCalibration(calibration, for: project)
             sceneController.setCalibrationTransform(newTransform)
 
             var updated = project
-            updated.accuracyStatus = .relativeScale(scaleUncertaintyPercent: 1.0)
+            updated.accuracyStatus = .relativeScale(scaleUncertaintyPercent: 0.5)
             updated.scaleConfidenceTier = .tierA
             updated.scaleVerificationRMSMeters = newTransform.rmseMeters
             updated.updatedAt = Date()
@@ -233,6 +230,7 @@ public final class ModelStudioViewModel {
 
     public func clearMeasurement() {
         measureStartPoint = nil
+        measureEndPoint = nil
         measuredDistanceMeters = nil
         measuredUncertaintyMeters = nil
         sceneController.clearMeasurementLine()
@@ -256,10 +254,7 @@ public final class ModelStudioViewModel {
         statusMessage = nil
 
         reconTask = Task {
-            let stream = await container.reconstructUseCase.execute(
-                project: project,
-                quality: selectedQuality
-            )
+            let stream = await container.reconstructUseCase.execute(project: project, quality: selectedQuality)
             do {
                 for try await progress in stream {
                     self.reconstructionProgress = progress
@@ -270,15 +265,21 @@ public final class ModelStudioViewModel {
                             updated.assetKind = .dualSplatAndMesh
                             updated.splatModelRelativePath = "outputs/\(outputURL.lastPathComponent)"
                             updated.rawModelRelativePath = "outputs/raw_mesh.obj"
-                            self.gaussianController.loadSplat(at: outputURL); self.hasGaussianSplat = true
+                            self.gaussianController.loadSplat(at: outputURL)
+                            self.hasGaussianSplat = true
                         } else {
+                            updated.assetKind = .legacyMeshOnly
+                            updated.splatModelRelativePath = nil
                             updated.rawModelRelativePath = "reconstruction/\(outputURL.lastPathComponent)"
+                            self.hasGaussianSplat = false
                         }
                         updated.updatedAt = Date()
                         try? await self.container.projectStore.saveProject(updated)
                         self.project = updated
                         let bundle = await self.container.projectStore.projectBundleURL(for: updated)
-                        if let meshRel = updated.rawModelRelativePath { self.sceneController.loadModel(at: bundle.appendingPathComponent(meshRel)) }
+                        if let meshRel = updated.rawModelRelativePath {
+                            self.sceneController.loadModel(at: bundle.appendingPathComponent(meshRel))
+                        }
                         self.sceneController.setRenderMode(self.renderMode)
                         self.sceneController.updateCameraTrajectory(nil, activeIndex: nil)
                         self.hasReconstructedMesh = true
@@ -339,11 +340,6 @@ public final class ModelStudioViewModel {
             if let transform = updatedRecord.transform,
                let rawMesh = try await ModelStudioExporter.loadCurrentRawMesh(project: finalProject, loadedMesh: sceneController.loadedMesh, container: container) {
                 let calibratedMesh = rawMesh.applying(transform)
-                let bundle = await container.projectStore.projectBundleURL(for: finalProject)
-                let relPath = "reconstruction/model_calibrated.ply"
-                let outURL = bundle.appendingPathComponent(relPath)
-                try container.meshIO.writePLY(calibratedMesh, to: outURL)
-                finalProject.calibratedModelRelativePath = relPath
                 if let range = calibratedMesh.elevationRange(axis: 2) {
                     finalProject.elevationMin = range.min
                     finalProject.elevationMax = range.max

@@ -145,7 +145,8 @@ public final class GaussianRenderer {
         self.projectFwd = try SlangCompiledKernel.load(name: "project_to_screen_fwd", bundle: .module)
         self.projectBwd = try SlangCompiledKernel.load(name: "project_to_screen_bwd", bundle: .module)
         self.rasterizeFwd = try SlangCompiledKernel.load(name: "rasterize_fwd", bundle: .module)
-        self.rasterizeBwd = try SlangCompiledKernel.load(name: "rasterize_bwd_coop", bundle: .module)
+        let bwdName = GPUCapability.supportsApple7GPU ? "rasterize_bwd_coop" : "rasterize_bwd"
+        self.rasterizeBwd = try SlangCompiledKernel.load(name: bwdName, bundle: .module)
         self.shEvalFwd = try SlangCompiledKernel.load(name: "sh_eval_deg3_fwd", bundle: .module)
         self.shEvalBwd = try SlangCompiledKernel.load(name: "sh_eval_deg3_bwd", bundle: .module)
     }

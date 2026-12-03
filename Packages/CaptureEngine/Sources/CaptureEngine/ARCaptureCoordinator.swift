@@ -527,12 +527,35 @@ public final class ARCaptureCoordinator: NSObject, ARSessionDelegate, @unchecked
                     to: state.project
                 )
                 self.withState { self.activeProject = updatedProject }
+                if updatedProject.frameCount == 12 && !self.withState({ self.isExposureLocked }) {
+                    self.lockExposureAndFocusIfSupported()
+                }
                 await MainActor.run { self.impactCapture.impactOccurred() }
                 self.onProjectUpdated?(updatedProject)
                 self.emitTelemetry(frameCount: updatedProject.frameCount, warning: nil, overlap: eval.estimatedOverlap)
             } catch {
                 JianshanLog.capture.error("Failed to write keyframe: \(error.localizedDescription, privacy: .public)")
             }
+        }
+    }
+
+    private func lockExposureAndFocusIfSupported() {
+        guard let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera else { return }
+        do {
+            try device.lockForConfiguration()
+            if device.isExposureModeSupported(.locked) {
+                device.exposureMode = .locked
+            }
+            if device.isWhiteBalanceModeSupported(.locked) {
+                device.whiteBalanceMode = .locked
+            }
+            if device.isFocusModeSupported(.locked) {
+                device.focusMode = .locked
+            }
+            device.unlockForConfiguration()
+            withState { self.isExposureLocked = true }
+        } catch {
+            JianshanLog.capture.notice("Auto exposure/focus lock skipped: \(error.localizedDescription, privacy: .public)")
         }
     }
 

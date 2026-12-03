@@ -10,7 +10,7 @@ import RenderingEngine
 /// - Single tap: raycast elevation probe / 3D ruler / GCP placement
 struct TerrainCanvasView: UIViewRepresentable {
     let controller: TerrainSceneController
-    let onTap: (CGPoint) -> Void
+    let onTap: (CGPoint, CGSize) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(controller: controller, onTap: onTap)
@@ -46,13 +46,15 @@ struct TerrainCanvasView: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ uiView: ARView, context: Context) {}
+    func updateUIView(_ uiView: ARView, context: Context) {
+        controller.updateViewportSize(uiView.bounds.size)
+    }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         let controller: TerrainSceneController
-        let onTap: (CGPoint) -> Void
+        let onTap: (CGPoint, CGSize) -> Void
 
-        init(controller: TerrainSceneController, onTap: @escaping (CGPoint) -> Void) {
+        init(controller: TerrainSceneController, onTap: @escaping (CGPoint, CGSize) -> Void) {
             self.controller = controller
             self.onTap = onTap
         }
@@ -70,7 +72,8 @@ struct TerrainCanvasView: UIViewRepresentable {
 
         @MainActor @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             guard let view = gesture.view else { return }
-            onTap(gesture.location(in: view))
+            controller.updateViewportSize(view.bounds.size)
+            onTap(gesture.location(in: view), view.bounds.size)
         }
 
         @MainActor @objc func handleDoubleTap(_ gesture: UITapGestureRecognizer) {

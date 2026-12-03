@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import simd
 import SpatialFusionCore
 
@@ -81,6 +82,23 @@ public final class OrbitCameraController {
         let rawDir: SIMD3<Float> = basis.forward + rightTerm + upTerm
         let dir = simd_normalize(rawDir)
         return (cameraPosition, dir)
+    }
+
+    /// Projects a camera-centered 3D point (i.e. `localPoint - meshCenterOffset`) to screen coordinates
+    /// matching `rayForNormalizedScreen`, RealityKit's `PerspectiveCamera`, and MetalSplatter's projection.
+    public func projectToScreen(point: SIMD3<Float>, viewportSize: CGSize) -> CGPoint? {
+        guard viewportSize.width > 1, viewportSize.height > 1 else { return nil }
+        let camH = inverseSceneTransformMatrix * SIMD4<Float>(point.x, point.y, point.z, 1.0)
+        let z = -camH.z
+        guard z > dynamicClipPlanes.near * 0.5 else { return nil }
+        let tanHalf = tan(fovYRadians * 0.5)
+        let aspect = max(Float(viewportSize.width / viewportSize.height), 0.2)
+        let nx = camH.x / (z * tanHalf * aspect)
+        let ny = camH.y / (z * tanHalf)
+        guard nx.isFinite, ny.isFinite else { return nil }
+        let sx = CGFloat((nx + 1.0) * 0.5) * viewportSize.width
+        let sy = CGFloat((1.0 - ny) * 0.5) * viewportSize.height
+        return CGPoint(x: sx, y: sy)
     }
 
     /// Called at `.began` of single-finger orbit: cancels inertia and snaps `pivot` depth onto the 3D surface

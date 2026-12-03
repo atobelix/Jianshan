@@ -7,19 +7,13 @@ import JianshanDomain
 
 /// Errors emitted during Stage 1–3 offline geometric preprocessing.
 public enum GeometryPreprocessorError: LocalizedError, Sendable {
-    case missingManifest(URL)
     case insufficientValidFrames(found: Int, minimum: Int)
-    case imageDecodeFailed(String)
     case emptyMVSSeedCloud
 
     public var errorDescription: String? {
         switch self {
-        case .missingManifest(let url):
-            return "未找到采集关键帧清单：\(url.lastPathComponent)"
         case .insufficientValidFrames(let found, let minimum):
             return "有效关键帧不足（当前 \(found) 帧，至少需要 \(minimum) 帧）"
-        case .imageDecodeFailed(let name):
-            return "无法解码关键帧图像：\(name)"
         case .emptyMVSSeedCloud:
             return "多视角立体匹配未生成有效三维种子点，请确保扫描时有足够平移视差与纹理"
         }
@@ -28,8 +22,8 @@ public enum GeometryPreprocessorError: LocalizedError, Sendable {
 
 /// Concrete Stage 1–3 offline geometry preprocessor implementing RFC v3.0 §6:
 /// 1. Physical motion-blur & exposure filtering (`JianshanFrameQualityFilter`)
-/// 2. GPU ORB + ARKit relative-motion Square-Root Bundle Adjustment (`BundleAdjustment`)
-/// 3. Mobile3DRecon-style CostVolume MVS (`CostVolumeMVS`) with Galliani consistency fusion
+/// 2. GPU/CPU ORB + ARKit relative-motion Square-Root Bundle Adjustment (`BundleAdjustment`)
+/// 3. Mobile3DRecon-style CostVolume MVS (`CostVolumeMVS`) with 8-path SGM & Galliani consistency fusion
 public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
 
     public struct Options: Sendable {
@@ -63,7 +57,7 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
         captureDir: URL,
         parameters: FrameQualityParameters
     ) async throws -> [Int] {
-        let frames = try loadKeyframeManifest(from: captureDir)
+        let frames = try CaptureDatasetLoader.loadKeyframes(from: captureDir)
         guard frames.count >= 5 else {
             throw GeometryPreprocessorError.insufficientValidFrames(found: frames.count, minimum: 5)
         }
@@ -78,7 +72,7 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
         frameIndices: [Int],
         progress: @Sendable (Double, String) -> Void
     ) async throws -> (poses: [simd_float4x4], landmarks: [SIMD3<Float>], rmsePx: Float) {
-        let allFrames = try loadKeyframeManifest(from: captureDir)
+        let allFrames = try CaptureDatasetLoader.loadKeyframes(from: captureDir)
         let selected = frameIndices.compactMap { idx -> KeyframeMeta? in
             idx >= 0 && idx < allFrames.count ? allFrames[idx] : nil
         }
@@ -86,7 +80,7 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
             throw GeometryPreprocessorError.insufficientValidFrames(found: selected.count, minimum: 5)
         }
 
-        progress(0.05, "正在加载关键帧并提取 GPU ORB 特征...")
+        progress(0.05, "正在加载关键帧并提取 ORB 特征...")
 
         var initialViewmats: [[Float]] = []
         var scaledIntrinsics: [Intrinsics] = []
@@ -96,18 +90,16 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
         features.reserveCapacity(selected.count)
 
         for (i, meta) in selected.enumerated() {
-            let imageURL = resolveImageURL(for: meta, in: captureDir)
-            let decoded = try decodeRGB(at: imageURL, targetLongSide: options.baLongSidePx)
-            let c2w = matrix4x4(fromColumnMajor16: meta.cameraTransform)
+            let imageURL = CaptureDatasetLoader.resolveImageURL(for: meta, in: captureDir)
+            let decoded = try CaptureDatasetLoader.decodeFrame(at: imageURL, targetLongSide: options.baLongSidePx)
+            let c2w = CaptureDatasetLoader.matrix4x4(fromColumnMajor16: meta.cameraTransform)
             let vm = PoseConversion.viewmat(fromCameraToWorld: c2w)
-            let rawK = parseIntrinsics(from: meta.intrinsics, width: decoded.origWidth, height: decoded.origHeight)
-            let k = PoseConversion.scaledIntrinsics(
-                fx: rawK.fx, fy: rawK.fy, cx: rawK.cx, cy: rawK.cy,
-                originalWidth: decoded.origWidth, originalHeight: decoded.origHeight,
-                scaledWidth: decoded.width, scaledHeight: decoded.height
+            let k = CaptureDatasetLoader.scaledIntrinsics(
+                raw: meta.intrinsics,
+                origW: decoded.origWidth, origH: decoded.origHeight,
+                scaledW: decoded.width, scaledH: decoded.height
             )
-            let rgb = MLXArray(decoded.rgbBytes, [decoded.height, decoded.width, 3]).asType(.float32) / 255.0
-            let luma = CensusTransform.rgbToLuma(rgb)
+            let luma = MLXArray(decoded.lumaBytes, [decoded.height, decoded.width]).asType(.float32) / 255.0
             let feat = ORBPipeline.extract(luma: luma, fastThreshold: 0.05, maxKeypoints: options.maxORBKeypointsPerFrame)
             initialViewmats.append(vm)
             scaledIntrinsics.append(k)
@@ -115,13 +107,12 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
 
             if i % 8 == 0 {
                 let frac = 0.05 + 0.35 * Double(i + 1) / Double(selected.count)
-                progress(frac, "提取特征 \(i + 1)/\(selected.count)...")
+                progress(frac, "特征提取 \(i + 1)/\(selected.count)...")
             }
         }
 
         progress(0.45, "正在匹配相邻帧与回环帧特征...")
 
-        // Build candidate pairs: temporal neighbors (1, 2, 4) + spatial proximity loop closures.
         var pairs: [(Int, Int)] = []
         let n = selected.count
         for i in 0..<n {
@@ -131,7 +122,6 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
         }
         pairs.append(contentsOf: spatialLoopCandidates(viewmats: initialViewmats))
 
-        // Match ORB features and assemble 2D-3D tracks via union-find.
         var parent = [Int]()
         var kpToGlobal: [[Int]] = []
         var globalToFrameKp: [(frame: Int, kp: Int)] = []
@@ -170,7 +160,6 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
             }
         }
 
-        // Group tracks seen in >= 2 distinct frames.
         var tracksByRoot: [Int: [(frame: Int, pixel: SIMD2<Float>)]] = [:]
         for gid in 0..<parent.count {
             let root = find(gid)
@@ -189,7 +178,6 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
             }
             guard uniqueObs.count >= 2 else { continue }
             let pid = initialPoints.count
-            // Triangulate initial 3D point from first and last view in the track.
             let o0 = uniqueObs.first!
             let o1 = uniqueObs.last!
             guard let pt = triangulateTwoView(
@@ -206,7 +194,6 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
             }
         }
 
-        // If insufficient tracks (e.g. blank wall), safely return ARKit poses without corrupting trajectory.
         guard initialPoints.count >= 30 else {
             let fallbackPoses = initialViewmats.map { PoseConversion.cameraToWorld(fromViewmat: $0) }
             return (fallbackPoses, initialPoints, 0)
@@ -246,7 +233,7 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
         return (refinedC2W, baResult.state.points, finalRMSE)
     }
 
-    // MARK: - Stage 3: CostVolume Multi-View Stereo (Plane-Sweep + SIMD SGM)
+    // MARK: - Stage 3: CostVolume Multi-View Stereo (Plane-Sweep + 8-Path SGM)
 
     public func runCostVolumeMVS(
         captureDir: URL,
@@ -255,8 +242,8 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
         landmarks: [SIMD3<Float>],
         outputSeedPLY: URL,
         progress: @Sendable (Double, String) -> Void
-    ) async throws -> Int {
-        let allFrames = try loadKeyframeManifest(from: captureDir)
+    ) async throws -> (pointCount: Int, depthViews: [Int: CostVolumeMVS.DepthView]) {
+        let allFrames = try CaptureDatasetLoader.loadKeyframes(from: captureDir)
         let selected = frameIndices.compactMap { idx -> KeyframeMeta? in
             idx >= 0 && idx < allFrames.count ? allFrames[idx] : nil
         }
@@ -274,129 +261,86 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
         intrinsics.reserveCapacity(selected.count)
 
         for (i, meta) in selected.enumerated() {
-            let imageURL = resolveImageURL(for: meta, in: captureDir)
-            let decoded = try decodeRGB(at: imageURL, targetLongSide: options.mvsLongSidePx)
+            let imageURL = CaptureDatasetLoader.resolveImageURL(for: meta, in: captureDir)
+            let decoded = try CaptureDatasetLoader.decodeFrame(at: imageURL, targetLongSide: options.mvsLongSidePx)
             let rgb = MLXArray(decoded.rgbBytes, [decoded.height, decoded.width, 3]).asType(.float32) / 255.0
             eval(rgb)
             let vm = PoseConversion.viewmat(fromCameraToWorld: refinedPoses[i])
-            let rawK = parseIntrinsics(from: meta.intrinsics, width: decoded.origWidth, height: decoded.origHeight)
-            let k = PoseConversion.scaledIntrinsics(
-                fx: rawK.fx, fy: rawK.fy, cx: rawK.cx, cy: rawK.cy,
-                originalWidth: decoded.origWidth, originalHeight: decoded.origHeight,
-                scaledWidth: decoded.width, scaledHeight: decoded.height
+            let k = CaptureDatasetLoader.scaledIntrinsics(
+                raw: meta.intrinsics,
+                origW: decoded.origWidth, origH: decoded.origHeight,
+                scaledW: decoded.width, scaledH: decoded.height
             )
             images.append(rgb)
             viewmats.append(vm)
             intrinsics.append(k)
         }
 
-        let sceneCenter: SIMD3<Float>
-        if !landmarks.isEmpty {
-            var sum = SIMD3<Float>.zero
-            for p in landmarks { sum += p }
-            sceneCenter = sum / Float(landmarks.count)
-        } else {
-            var sum = SIMD3<Float>.zero
-            for vm in viewmats { sum += FrameSubsampler.cameraCenter(viewmat: vm) }
-            sceneCenter = sum / Float(viewmats.count)
+        // Ensure DepthRangeEstimator has valid frustum anchors even on low-texture captures
+        var effectiveLandmarks = landmarks
+        if effectiveLandmarks.count < 10 {
+            for pose in refinedPoses {
+                let camPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
+                let fwd = simd_normalize(-SIMD3<Float>(pose.columns.2.x, pose.columns.2.y, pose.columns.2.z))
+                for d: Float in [0.45, 1.1, 2.2] {
+                    effectiveLandmarks.append(camPos + fwd * d)
+                }
+            }
         }
 
-        progress(0.35, "正在执行 Plane-Sweep + 8 路径 SIMD SGM 多视角立体匹配...")
+        var sum = SIMD3<Float>.zero
+        for p in effectiveLandmarks { sum += p }
+        let sceneCenter = sum / Float(effectiveLandmarks.count)
+
+        progress(0.35, "正在执行 Plane-Sweep + 8 路径 SGM 多视角立体匹配...")
 
         let inputs = CostVolumeMVS.Inputs(
             viewmats: viewmats,
             intrinsics: intrinsics,
             rgbImages: images,
-            sparsePoints: landmarks,
+            sparsePoints: effectiveLandmarks,
             sceneCenter: sceneCenter
         )
-        let mvsResult = CostVolumeMVS.build(inputs: inputs, parameters: options.mvsParameters)
+        var capturedDepths: [CostVolumeMVS.DepthView] = []
+        let mvsResult = CostVolumeMVS.build(
+            inputs: inputs,
+            parameters: options.mvsParameters,
+            depthMaps: { dv in capturedDepths.append(dv) }
+        )
         let pointCount = mvsResult.positions.shape[0]
         guard pointCount > 0 else {
             throw GeometryPreprocessorError.emptyMVSSeedCloud
         }
 
+        var depthViewsByFrame: [Int: CostVolumeMVS.DepthView] = [:]
+        for dv in capturedDepths {
+            if let frameIdx = viewmats.firstIndex(of: dv.viewmat) {
+                depthViewsByFrame[frameIdx] = dv
+            }
+        }
+
         progress(0.90, "正在写入稠密种子点云（\(pointCount) 点）...")
-        try writeSeedPLY(positions: mvsResult.positions, colors: mvsResult.colors, to: outputSeedPLY)
+        eval(mvsResult.positions, mvsResult.colors)
+        let posArr = mvsResult.positions.asType(.float32).asArray(Float.self)
+        let colArr = mvsResult.colors.asType(.float32).asArray(Float.self)
+        var positions: [SIMD3<Float>] = []
+        var colors: [SIMD3<UInt8>] = []
+        positions.reserveCapacity(pointCount)
+        colors.reserveCapacity(pointCount)
+        for i in 0..<pointCount {
+            positions.append(SIMD3<Float>(posArr[i * 3 + 0], posArr[i * 3 + 1], posArr[i * 3 + 2]))
+            colors.append(SIMD3<UInt8>(
+                UInt8(clamping: Int((colArr[i * 3 + 0] * 255.0).rounded())),
+                UInt8(clamping: Int((colArr[i * 3 + 1] * 255.0).rounded())),
+                UInt8(clamping: Int((colArr[i * 3 + 2] * 255.0).rounded()))
+            ))
+        }
+        try CaptureDatasetLoader.writeBinaryPointCloudPLY(positions: positions, colors: colors, to: outputSeedPLY)
         progress(1.0, "MVS 稠密种子点云完成（\(pointCount) 点）")
-        return pointCount
+        return (pointCount, depthViewsByFrame)
     }
 
     // MARK: - Helpers
-
-    private func loadKeyframeManifest(from captureDir: URL) throws -> [KeyframeMeta] {
-        let candidates = [
-            captureDir.appendingPathComponent("keyframes.json"),
-            captureDir.appendingPathComponent("raw_capture/keyframes.json")
-        ]
-        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
-            let data = try Data(contentsOf: url)
-            return try JSONDecoder().decode([KeyframeMeta].self, from: data)
-        }
-        throw GeometryPreprocessorError.missingManifest(candidates[0])
-    }
-
-    private func resolveImageURL(for meta: KeyframeMeta, in captureDir: URL) -> URL {
-        let direct = captureDir.appendingPathComponent(meta.imageFilename)
-        if FileManager.default.fileExists(atPath: direct.path) { return direct }
-        let inImages = captureDir.appendingPathComponent("images").appendingPathComponent(meta.imageFilename)
-        if FileManager.default.fileExists(atPath: inImages.path) { return inImages }
-        return captureDir.appendingPathComponent("raw_capture/images").appendingPathComponent(meta.imageFilename)
-    }
-
-    private func decodeRGB(at url: URL, targetLongSide: Int) throws -> (rgbBytes: [UInt8], width: Int, height: Int, origWidth: Int, origHeight: Int) {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-              let origW = props[kCGImagePropertyPixelWidth] as? Int,
-              let origH = props[kCGImagePropertyPixelHeight] as? Int else {
-            throw GeometryPreprocessorError.imageDecodeFailed(url.lastPathComponent)
-        }
-        let thumbOpts: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(64, targetLongSide)
-        ]
-        guard let cgImg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) else {
-            throw GeometryPreprocessorError.imageDecodeFailed(url.lastPathComponent)
-        }
-        let w = cgImg.width
-        let h = cgImg.height
-        var rgba = [UInt8](repeating: 0, count: w * h * 4)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: &rgba, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-        ) else {
-            throw GeometryPreprocessorError.imageDecodeFailed(url.lastPathComponent)
-        }
-        ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: w, height: h))
-        var rgb = [UInt8](repeating: 0, count: w * h * 3)
-        for i in 0..<(w * h) {
-            rgb[i * 3 + 0] = rgba[i * 4 + 0]
-            rgb[i * 3 + 1] = rgba[i * 4 + 1]
-            rgb[i * 3 + 2] = rgba[i * 4 + 2]
-        }
-        return (rgb, w, h, origW, origH)
-    }
-
-    private func matrix4x4(fromColumnMajor16 arr: [Float]) -> simd_float4x4 {
-        guard arr.count == 16 else { return matrix_identity_float4x4 }
-        return simd_float4x4(
-            SIMD4<Float>(arr[0], arr[1], arr[2], arr[3]),
-            SIMD4<Float>(arr[4], arr[5], arr[6], arr[7]),
-            SIMD4<Float>(arr[8], arr[9], arr[10], arr[11]),
-            SIMD4<Float>(arr[12], arr[13], arr[14], arr[15])
-        )
-    }
-
-    private func parseIntrinsics(from arr: [Float], width: Int, height: Int) -> Intrinsics {
-        if arr.count == 9 && arr[0] > 10 && arr[4] > 10 {
-            return (fx: arr[0], fy: arr[4], cx: arr[6], cy: arr[7])
-        }
-        let f = Float(max(width, height)) * 0.85
-        return (fx: f, fy: f, cx: Float(width) * 0.5, cy: Float(height) * 0.5)
-    }
 
     private func spatialLoopCandidates(viewmats: [[Float]], minGap: Int = 10, maxPerFrame: Int = 3) -> [(Int, Int)] {
         let n = viewmats.count
@@ -456,43 +400,5 @@ public actor JianshanGeometryPreprocessor: OfflineGeometryPreprocessor {
         let p1 = c1 + t * d1
         guard simd_distance(p0, p1) < 0.08 * s else { return nil }
         return 0.5 * (p0 + p1)
-    }
-
-    private func writeSeedPLY(positions: MLXArray, colors: MLXArray, to url: URL) throws {
-        eval(positions, colors)
-        let n = positions.shape[0]
-        let posArr = positions.asType(.float32).asArray(Float.self)
-        let colArr = colors.asType(.float32).asArray(Float.self)
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        var data = Data()
-        let header = """
-        ply
-        format binary_little_endian 1.0
-        element vertex \(n)
-        property float x
-        property float y
-        property float z
-        property uchar red
-        property uchar green
-        property uchar blue
-        end_header\n
-        """
-        data.append(contentsOf: header.utf8)
-        data.reserveCapacity(data.count + n * 15)
-        for i in 0..<n {
-            var x = posArr[i * 3 + 0]
-            var y = posArr[i * 3 + 1]
-            var z = posArr[i * 3 + 2]
-            withUnsafeBytes(of: &x) { data.append(contentsOf: $0) }
-            withUnsafeBytes(of: &y) { data.append(contentsOf: $0) }
-            withUnsafeBytes(of: &z) { data.append(contentsOf: $0) }
-            let r = UInt8(clamping: Int((colArr[i * 3 + 0] * 255.0).rounded()))
-            let g = UInt8(clamping: Int((colArr[i * 3 + 1] * 255.0).rounded()))
-            let b = UInt8(clamping: Int((colArr[i * 3 + 2] * 255.0).rounded()))
-            data.append(r)
-            data.append(g)
-            data.append(b)
-        }
-        try data.write(to: url, options: .atomic)
     }
 }

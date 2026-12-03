@@ -15,18 +15,24 @@ public enum TerrainRenderMode: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 }
 
-/// Controls the 3D RealityKit spatial viewport:
-/// - Universal per-triangle RGB texture atlas for arbitrary 3D Surface Nets / TSDF meshes (1 draw call)
-/// - Single-draw-call batched colored 3D surfel preview during live frame-by-frame trajectory fusion
-/// - Live camera-trajectory frustum replay animation highlighting the active pose
-/// - Apple-Measure-style 3D point-to-point distance line & endpoint pins
+/// Controls the 3D RealityKit spatial viewport & shared `OrbitCameraController` + `MeshBVH`:
+/// - Explicit `PerspectiveCamera` locked to `orbitCamera.fovYRadians` (55°) and `dynamicClipPlanes`
+///   so screen-space raycasts align 100% with rendered pixels.
+/// - Exact Möller–Trumbore `MeshBVH` raycast in unscaled local ARKit metric coordinates.
 @MainActor
 public final class TerrainSceneController {
     public private(set) var arView: ARView?
     public private(set) var hasLoadedModel: Bool = false
     public private(set) var loadedMesh: TerrainMesh?
     public private(set) var renderMode: TerrainRenderMode = .realColor
+    public private(set) var meshCenterOffset: SIMD3<Float> = .zero
+    public private(set) var activeViewportSize: CGSize = CGSize(width: 390, height: 844)
 
+    public let orbitCamera = OrbitCameraController()
+    public var onCameraChanged: (() -> Void)?
+
+    private let cameraAnchor = AnchorEntity(world: .zero)
+    private let perspectiveCamera = PerspectiveCamera()
     private let terrainRoot = AnchorEntity(world: .zero)
     private let gcpPinContainer = Entity()
     private let trajectoryContainer = Entity()
@@ -37,12 +43,10 @@ public final class TerrainSceneController {
     private var activeTransform: Transform7P?
     private let meshIO = TerrainMeshIO()
 
-    private let orbitCamera = OrbitCameraController()
     private var inertiaDisplayLink: CADisplayLink?
     private var inertiaProxy: DisplayLinkProxy?
     private var lastInertiaTimestamp: CFTimeInterval = 0
     private var meshBVH: MeshBVH?
-    private var meshCenterOffset: SIMD3<Float> = .zero
     private var hasInitializedCameraFit = false
 
     public var minElevation: Float = 0.0
@@ -51,14 +55,34 @@ public final class TerrainSceneController {
     public var showContours: Bool = true
 
     public init() {
+        perspectiveCamera.camera.fieldOfViewInDegrees = orbitCamera.fovYRadians * 180.0 / .pi
+        cameraAnchor.addChild(perspectiveCamera)
         terrainRoot.addChild(gcpPinContainer)
         terrainRoot.addChild(trajectoryContainer)
         terrainRoot.addChild(measureContainer)
     }
 
+    public func updateViewportSize(_ size: CGSize) {
+        guard size.width > 1, size.height > 1 else { return }
+        activeViewportSize = size
+    }
+
+    public func projectLocalPointToScreen(_ localPoint: [Double], in viewportSize: CGSize? = nil) -> CGPoint? {
+        guard localPoint.count == 3 else { return nil }
+        let size = viewportSize ?? activeViewportSize
+        let p = SIMD3<Float>(Float(localPoint[0]), Float(localPoint[1]), Float(localPoint[2])) - meshCenterOffset
+        return orbitCamera.projectToScreen(point: p, viewportSize: size)
+    }
+
     public func attach(to view: ARView) {
         self.arView = view
+        if view.bounds.width > 1, view.bounds.height > 1 {
+            activeViewportSize = view.bounds.size
+        }
         view.environment.background = .color(.init(red: 0.05, green: 0.06, blue: 0.08, alpha: 1.0))
+        if cameraAnchor.scene == nil {
+            view.scene.addAnchor(cameraAnchor)
+        }
         if terrainRoot.scene == nil {
             view.scene.addAnchor(terrainRoot)
         }
@@ -91,6 +115,7 @@ public final class TerrainSceneController {
             hasLoadedModel = true
             buildHypsometricMaterial()
             applyActiveMaterial()
+            applyCameraTransform()
             return
         }
 
@@ -161,8 +186,15 @@ public final class TerrainSceneController {
         applyCameraTransform()
     }
 
-    /// Renders arbitrary 3D triangle meshes with high-res multi-view baked photo UV texture when available,
-    /// falling back to a packed per-triangle RGB texture atlas during live previews.
+    /// Fits camera framing when a 3DGS asset loads without an accompanying mesh yet.
+    public func fitExternalBoundsIfNeeded(center: SIMD3<Float>, radius: Float) {
+        guard !hasInitializedCameraFit else { return }
+        self.meshCenterOffset = center
+        orbitCamera.fit(center: .zero, radius: max(0.20, radius))
+        self.hasInitializedCameraFit = true
+        applyCameraTransform()
+    }
+
     private func makeArbitrary3DMeshEntity(
         from mesh: TerrainMesh,
         bakedTextureURL: URL? = nil,
@@ -246,7 +278,6 @@ public final class TerrainSceneController {
         return entity
     }
 
-    /// Renders up to 5,000 colored 3D surfels in ONE batched draw call during frame-by-frame reconstruction.
     private func makeBatchedSurfelCloudEntity(from mesh: TerrainMesh) -> ModelEntity? {
         let count = min(mesh.vertices.count, 5000)
         guard count > 0 else { return nil }
@@ -266,7 +297,6 @@ public final class TerrainSceneController {
         for i in 0..<count {
             let v = mesh.vertices[i]
             let p = SIMD3<Float>(Float(v[0]), Float(v[1]), Float(v[2]))
-            // 3D double-sided crossed quads (XY + XZ + YZ) so point previews never vanish edge-on like flat paper
             let planes: [(SIMD3<Float>, SIMD3<Float>)] = [
                 (SIMD3<Float>(halfSize, 0, 0), SIMD3<Float>(0, halfSize, 0)),
                 (SIMD3<Float>(halfSize, 0, 0), SIMD3<Float>(0, 0, halfSize)),
@@ -305,7 +335,6 @@ public final class TerrainSceneController {
         return ModelEntity(mesh: resource)
     }
 
-    /// Animates the camera trajectory during reconstruction, highlighting the currently fused pose.
     public func updateCameraTrajectory(_ poses: [[Float]]?, activeIndex: Int?) {
         trajectoryContainer.children.removeAll()
         guard let poses, !poses.isEmpty else { return }
@@ -335,12 +364,11 @@ public final class TerrainSceneController {
         }
     }
 
-    /// Renders an Apple-Measure-style 3D distance line & endpoint pins between two local 3D points.
     public func renderMeasurementLine(from pA: [Double], to pB: [Double]?) {
         measureContainer.children.removeAll()
         guard pA.count == 3 else { return }
         let a = SIMD3<Float>(Float(pA[0]), Float(pA[1]), Float(pA[2])) - meshCenterOffset
-        let pinMesh = MeshResource.generateSphere(radius: 0.018)
+        let pinMesh = MeshResource.generateSphere(radius: 0.012)
         let pinMat = UnlitMaterial(color: .white)
 
         let pinA = ModelEntity(mesh: pinMesh, materials: [pinMat])
@@ -355,9 +383,9 @@ public final class TerrainSceneController {
 
         let delta = b - a
         let length = simd_length(delta)
-        guard length > 0.002 else { return }
+        guard length > 0.001 else { return }
 
-        let lineMesh = MeshResource.generateBox(width: 0.008, height: length, depth: 0.008, cornerRadius: 0.004)
+        let lineMesh = MeshResource.generateBox(width: 0.006, height: length, depth: 0.006, cornerRadius: 0.003)
         let lineMat = UnlitMaterial(color: UIColor(red: 0.16, green: 0.90, blue: 0.82, alpha: 1.0))
         let line = ModelEntity(mesh: lineMesh, materials: [lineMat])
         line.position = (a + b) * 0.5
@@ -396,15 +424,16 @@ public final class TerrainSceneController {
         applyActiveMaterial()
     }
 
-    public func beginOrbit() {
+    public func beginOrbit(viewportSize: CGSize? = nil) {
         stopInertiaLoop()
         orbitCamera.cancelInertia()
-        let aspect = Float((arView?.bounds.width ?? 390) / max(1, arView?.bounds.height ?? 844))
-        // Snap orbit pivot depth onto the 3D surface at screen center (in shifted local coordinates)
+        let size = viewportSize ?? arView?.bounds.size ?? CGSize(width: 390, height: 844)
+        let aspect = Float(size.width / max(1, size.height))
         if let bvh = meshBVH {
             let ray = orbitCamera.rayForNormalizedScreen(nx: 0, ny: 0, aspect: aspect)
             if let hit = bvh.raycast(origin: ray.origin + meshCenterOffset, direction: ray.direction) {
                 orbitCamera.focus(on: hit.position - meshCenterOffset)
+                onCameraChanged?()
             }
         }
     }
@@ -421,17 +450,17 @@ public final class TerrainSceneController {
         }
     }
 
-    /// Zooms around the user's two-finger screen focal point (`focalX`, `focalY` in [-1, +1]).
-    public func zoom(scaleFactor: Float, focalX: Float = 0, focalY: Float = 0) {
+    public func zoom(scaleFactor: Float, focalX: Float = 0, focalY: Float = 0, viewportSize: CGSize? = nil) {
         stopInertiaLoop()
-        let aspect = Float((arView?.bounds.width ?? 390) / max(1, arView?.bounds.height ?? 844))
+        let size = viewportSize ?? arView?.bounds.size ?? CGSize(width: 390, height: 844)
+        let aspect = Float(size.width / max(1, size.height))
         orbitCamera.zoom(scaleFactor: scaleFactor, focalNX: focalX, focalNY: focalY, aspect: aspect)
         applyCameraTransform()
     }
 
-    public func pan(deltaX: Float, deltaY: Float) {
+    public func pan(deltaX: Float, deltaY: Float, viewportHeight: Float? = nil) {
         stopInertiaLoop()
-        let viewH = Float(arView?.bounds.height ?? 844)
+        let viewH = viewportHeight ?? Float(arView?.bounds.height ?? 844)
         orbitCamera.pan(deltaX: deltaX, deltaY: deltaY, viewportHeight: viewH)
         applyCameraTransform()
     }
@@ -475,7 +504,7 @@ public final class TerrainSceneController {
 
     public func renderControlPointPins(_ points: [ControlPoint]) {
         gcpPinContainer.children.removeAll()
-        let sphere = MeshResource.generateSphere(radius: 0.024)
+        let sphere = MeshResource.generateSphere(radius: 0.018)
         let normalMat = UnlitMaterial(color: UIColor(red: 0.16, green: 0.84, blue: 0.76, alpha: 1.0))
         let outlierMat = UnlitMaterial(color: UIColor(red: 0.95, green: 0.25, blue: 0.25, alpha: 1.0))
 
@@ -490,23 +519,24 @@ public final class TerrainSceneController {
         }
     }
 
-    public func probeElevation(at screenPoint: CGPoint, snapToVertex: Bool = false) -> ElevationProbeReading? {
-        guard let arView else { return nil }
+    /// Exact Möller–Trumbore raycast in unscaled local metric space using `orbitCamera` + `MeshBVH`.
+    /// Works identically regardless of whether the user is viewing the 3DGS canvas or the Mesh canvas.
+    public func probeElevation(at screenPoint: CGPoint, in viewportSize: CGSize? = nil) -> ElevationProbeReading? {
+        let size = viewportSize ?? ((arView?.bounds.width ?? 0) > 1 ? arView!.bounds.size : activeViewportSize)
+        guard size.width > 1, size.height > 1 else { return nil }
         var localPoint: SIMD3<Float>?
 
-        // Primary exact raycast via `MeshBVH` in unscaled local metric space (Review Item H)
-        if let bvh = meshBVH, arView.bounds.width > 1, arView.bounds.height > 1 {
-            let nx = Float((screenPoint.x / arView.bounds.width) * 2.0 - 1.0)
-            let ny = Float(1.0 - (screenPoint.y / arView.bounds.height) * 2.0)
-            let aspect = Float(arView.bounds.width / arView.bounds.height)
+        if let bvh = meshBVH {
+            let nx = Float((screenPoint.x / size.width) * 2.0 - 1.0)
+            let ny = Float(1.0 - (screenPoint.y / size.height) * 2.0)
+            let aspect = Float(size.width / size.height)
             let ray = orbitCamera.rayForNormalizedScreen(nx: nx, ny: ny, aspect: aspect)
             if let hit = bvh.raycast(origin: ray.origin + meshCenterOffset, direction: ray.direction) {
-                localPoint = snapToVertex ? bvh.snapToNearestVertex(hit: hit, snapRadiusMeters: 0.015) : hit.position
+                localPoint = hit.position
             }
         }
 
-        // Fallback to RealityKit hitTest if BVH unavailable (e.g. USDZ external model)
-        if localPoint == nil, let target = terrainEntity {
+        if localPoint == nil, let arView, let target = terrainEntity {
             let hits = arView.hitTest(screenPoint)
             if let surfaceHit = hits.first(where: { $0.entity === target || $0.entity.parent === target }) ?? hits.first {
                 localPoint = target.convert(position: surfaceHit.position, from: nil)
@@ -536,10 +566,11 @@ public final class TerrainSceneController {
         }
     }
 
-    public func probeScreenCenter(snapToVertex: Bool = true) -> ElevationProbeReading? {
-        guard let arView else { return nil }
-        let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
-        return probeElevation(at: center, snapToVertex: snapToVertex)
+    public func probeScreenCenter(in viewportSize: CGSize? = nil) -> ElevationProbeReading? {
+        let size = viewportSize ?? ((arView?.bounds.width ?? 0) > 1 ? arView!.bounds.size : activeViewportSize)
+        guard size.width > 1, size.height > 1 else { return nil }
+        let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
+        return probeElevation(at: center, in: size)
     }
 
     public func focusOnLocalPoint(_ point: [Double]) {
@@ -550,8 +581,12 @@ public final class TerrainSceneController {
     }
 
     private func applyCameraTransform() {
-        // Pure rigid camera inverse transform (scale = 1.0 always -> zero measurement scale pollution)
+        let clip = orbitCamera.dynamicClipPlanes
+        perspectiveCamera.camera.fieldOfViewInDegrees = orbitCamera.fovYRadians * 180.0 / .pi
+        perspectiveCamera.camera.near = clip.near
+        perspectiveCamera.camera.far = clip.far
         terrainRoot.transform = Transform(matrix: orbitCamera.inverseSceneTransformMatrix)
+        onCameraChanged?()
     }
 
     private func buildHypsometricMaterial() {
@@ -581,7 +616,6 @@ public final class TerrainSceneController {
         }
     }
 
-    /// Builds a crisp 3D hollow wireframe camera frustum (8 thin 3D edge beams) instead of flat filled triangles.
     private static func makeFrustumMesh() -> MeshResource {
         let w: Float = 0.028, h: Float = 0.019, d: Float = -0.052
         let apex = SIMD3<Float>(0, 0, 0)

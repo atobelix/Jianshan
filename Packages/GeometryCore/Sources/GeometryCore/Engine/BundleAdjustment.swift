@@ -246,7 +246,7 @@ public enum BundleAdjustment {
         var system: ReducedSystem
         var gpu: (lin: MLXArray, pdata: MLXArray)?
         var cpu: (lin: [Double], pdata: [Double])?
-        if nPt >= gpuMinPoints {
+        if GPUCapability.supportsApple7GPU && nPt >= gpuMinPoints {
             let r = reduceGPU(state: state, layout: layout, huberThreshold: huberThreshold,
                               pointDamping: pointDamping, firstFree: firstFree,
                               estimateDistortion: estimateDistortion)

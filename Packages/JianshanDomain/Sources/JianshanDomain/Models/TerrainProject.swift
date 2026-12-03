@@ -69,8 +69,8 @@ public enum ReconstructionQuality: String, Codable, Sendable, CaseIterable, Iden
     public var subtitle: String {
         switch self {
         case .preview: return "快速验证覆盖范围"
-        case .standard: return "均衡速度与细节"
-        case .high: return "全分辨率网格重建"
+        case .standard: return "3DGS + 可测网格（均衡）"
+        case .high: return "全分辨率 3DGS + 精细网格"
         }
     }
 }
@@ -85,7 +85,6 @@ public struct TerrainProject: Identifiable, Codable, Sendable, Equatable {
     public var crs: CoordinateReferenceSystem
     public var bundleFolderName: String
     public var rawModelRelativePath: String?
-    public var calibratedModelRelativePath: String?
     public var previewCloudRelativePath: String?
     public var thumbnailRelativePath: String?
     public var elevationMin: Double?
@@ -118,7 +117,6 @@ public struct TerrainProject: Identifiable, Codable, Sendable, Equatable {
         crs: CoordinateReferenceSystem = .cgcs2000GaussKruger3(zone: 39),
         bundleFolderName: String? = nil,
         rawModelRelativePath: String? = nil,
-        calibratedModelRelativePath: String? = nil,
         previewCloudRelativePath: String? = nil,
         thumbnailRelativePath: String? = nil,
         elevationMin: Double? = nil,
@@ -145,7 +143,6 @@ public struct TerrainProject: Identifiable, Codable, Sendable, Equatable {
             .replacingOccurrences(of: "/", with: "-")
         self.bundleFolderName = bundleFolderName ?? "\(safePrefix)_\(id.uuidString.prefix(8)).terrainproj"
         self.rawModelRelativePath = rawModelRelativePath
-        self.calibratedModelRelativePath = calibratedModelRelativePath
         self.previewCloudRelativePath = previewCloudRelativePath
         self.thumbnailRelativePath = thumbnailRelativePath
         self.elevationMin = elevationMin

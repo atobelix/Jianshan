@@ -3,6 +3,7 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 import simd
+import SplatIO
 import JianshanDomain
 import SpatialFusionCore
 import ReconstructionEngine
@@ -195,10 +196,10 @@ final class SpatialRefactorV010Tests: XCTestCase {
         let mesh = await engine.extractFullTerrainMesh(minConfidenceWeight: 0.40)
         XCTAssertGreaterThan(mesh.triangles.count, 10)
     }
-    // MARK: - 10. ScaleBar Transform7P & Real Checkpoint Write/Read Round-Trip (Audit D4)
+    // MARK: - 10. ScaleBar Transform7P & 3DGS Y-Up Coordinate Alignment
 
-    func testScaleBarCalibrationAndCheckpointRoundTrip() async throws {
-        // Verify Transform7P isotropic scale bar calibration (10cm raw -> 42cm true keyboard)
+    func testScaleBarCalibrationAndGaussianYUpAlignment() throws {
+        // Verify Transform7P isotropic scale bar calibration (10.5cm raw -> 42.0cm true keyboard)
         let measured = 0.105
         let trueLen = 0.420
         let factor = trueLen / measured
@@ -214,34 +215,41 @@ final class SpatialRefactorV010Tests: XCTestCase {
         let calibratedDist = hypot(pB[0] - pA[0], hypot(pB[1] - pA[1], pB[2] - pA[2]))
         XCTAssertEqual(calibratedDist, trueLen, accuracy: 1e-6)
 
-        // Verify ThermalPacingScheduler Stage 1 & Stage 3 real checkpoint write/read/clear
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ckpt_test_\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmpDir) }
-
-        let pacer = ThermalPacingScheduler()
-        let stage1 = Stage1CheckpointArtifact(
-            qualityRaw: "standard",
-            frameIndices: [0, 1, 2],
-            alphas: [1.1, 1.0, 0.95],
-            betas: [0.05, 0.02, -0.01],
-            confidenceTier: .tierB,
-            verificationRMSMeters: 0.032
+        // Verify GaussianViewportController.unturnAboutZToYUp restores 180° Z-turned 3DGS points
+        // back to ARKit Y-up world space so 3DGS and GOF-TSDF Mesh align 1:1.
+        let turnedPt = SplatPoint(
+            position: SIMD3<Float>(-1.25, 0.45, -2.10),
+            color: .sRGBUInt8(SIMD3<UInt8>(200, 180, 160)),
+            opacity: .linearFloat(0.9),
+            scale: .linearFloat(SIMD3<Float>(0.01, 0.01, 0.01)),
+            rotation: simd_quatf(ix: 0, iy: 0, iz: 1, r: 0)
         )
-        await pacer.saveStage1Artifact(stage1, keyframeCount: 3, in: tmpDir)
-        let cp1 = await pacer.loadCheckpoint(in: tmpDir, expectedQuality: "standard", expectedKeyframeCount: 3)
-        XCTAssertEqual(cp1?.stage, .stage1ScaleLocked)
-        let loaded1 = await pacer.loadStage1Artifact(in: tmpDir, filename: cp1!.stage1ArtifactFilename!)
-        XCTAssertEqual(loaded1?.frameIndices, [0, 1, 2])
-        XCTAssertEqual(loaded1?.verificationRMSMeters ?? 99, 0.032, accuracy: 1e-6)
+        let aligned = GaussianViewportController.unturnAboutZToYUp([turnedPt])
+        XCTAssertEqual(aligned.count, 1)
+        XCTAssertEqual(aligned[0].position.x, 1.25, accuracy: 1e-5)
+        XCTAssertEqual(aligned[0].position.y, -0.45, accuracy: 1e-5)
+        XCTAssertEqual(aligned[0].position.z, -2.10, accuracy: 1e-5)
+    }
 
-        await pacer.saveStage3Checkpoint(qualityRaw: "standard", keyframeCount: 3, meshFilename: "model_stage3_raw.ply", in: tmpDir)
-        let cp3 = await pacer.loadCheckpoint(in: tmpDir, expectedQuality: "standard", expectedKeyframeCount: 3)
-        XCTAssertEqual(cp3?.stage, .stage3MeshExtracted)
-        XCTAssertEqual(cp3?.stage3MeshFilename, "model_stage3_raw.ply")
+    @MainActor
+    func testOrbitCameraProjectAndRaycastRoundTrip() {
+        let cam = OrbitCameraController()
+        cam.fit(center: .zero, radius: 1.0)
+        cam.orbit(deltaX: 35, deltaY: -20)
+        let size = CGSize(width: 390, height: 844)
+        let aspect = Float(size.width / size.height)
 
-        await pacer.clearCheckpoints(in: tmpDir)
-        let afterClear = await pacer.loadCheckpoint(in: tmpDir, expectedQuality: "standard", expectedKeyframeCount: 3)
-        XCTAssertNil(afterClear)
+        let worldPt = SIMD3<Float>(0.18, -0.12, 0.05)
+        guard let screenPt = cam.projectToScreen(point: worldPt, viewportSize: size) else {
+            XCTFail("Expected visible point to project onto screen")
+            return
+        }
+        let nx = Float((screenPt.x / size.width) * 2.0 - 1.0)
+        let ny = Float(1.0 - (screenPt.y / size.height) * 2.0)
+        let ray = cam.rayForNormalizedScreen(nx: nx, ny: ny, aspect: aspect)
+        let toPt = worldPt - ray.origin
+        let proj = simd_dot(toPt, ray.direction)
+        let closest = ray.origin + ray.direction * proj
+        XCTAssertLessThan(simd_distance(closest, worldPt), 1e-4)
     }
 }

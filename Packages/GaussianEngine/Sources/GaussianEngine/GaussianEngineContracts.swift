@@ -61,10 +61,10 @@ public struct GaussianTrainingConfiguration: Codable, Sendable, Equatable {
             self.targetIterations = 800
             self.maxGaussians = min(120_000, memoryTier.maxGaussians)
         case .standard:
-            self.targetIterations = 1800
-            self.maxGaussians = memoryTier.maxGaussians
+            self.targetIterations = 1200
+            self.maxGaussians = min(220_000, memoryTier.maxGaussians)
         case .high:
-            self.targetIterations = 2900
+            self.targetIterations = 2400
             self.maxGaussians = min(350_000, memoryTier.maxGaussians)
         }
         self.trainingLongSidePx = memoryTier.trainingLongSidePx

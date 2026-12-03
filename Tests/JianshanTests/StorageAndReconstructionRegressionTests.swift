@@ -4,6 +4,7 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 import JianshanDomain
+import GeometryCore
 import ProjectStorage
 import ReconstructionEngine
 
@@ -45,6 +46,28 @@ final class StorageAndReconstructionRegressionTests: XCTestCase {
     func testSpatialReconstructionPipelineEngineIdentity() {
         let pipeline = SpatialReconstructionPipeline()
         XCTAssertTrue(pipeline.engineName.contains("3DGS"))
+    }
+
+    func testCaptureDatasetLoaderBinaryPLYRoundTrip() throws {
+        let tmpPLY = FileManager.default.temporaryDirectory
+            .appendingPathComponent("seed_cloud_\(UUID().uuidString).ply")
+        defer { try? FileManager.default.removeItem(at: tmpPLY) }
+
+        let positions: [SIMD3<Float>] = [
+            SIMD3<Float>(0.1, -0.2, -1.5),
+            SIMD3<Float>(0.4, 0.3, -1.8)
+        ]
+        let colors: [SIMD3<UInt8>] = [
+            SIMD3<UInt8>(255, 128, 64),
+            SIMD3<UInt8>(10, 200, 250)
+        ]
+        try CaptureDatasetLoader.writeBinaryPointCloudPLY(positions: positions, colors: colors, to: tmpPLY)
+        let loaded = try CaptureDatasetLoader.readBinaryPointCloudPLY(from: tmpPLY)
+        XCTAssertEqual(loaded.positions.count, 2)
+        XCTAssertEqual(loaded.positions[0].x, 0.1, accuracy: 1e-6)
+        XCTAssertEqual(loaded.positions[1].z, -1.8, accuracy: 1e-6)
+        XCTAssertEqual(loaded.colors[0], SIMD3<UInt8>(255, 128, 64))
+        XCTAssertEqual(loaded.colors[1], SIMD3<UInt8>(10, 200, 250))
     }
     func testMeshPostProcessorPrunesFloatingShardsAndPreservesMainSurface() {
         // Main 5x5 connected grid (32 triangles) + 1 disconnected 1-triangle floating shard

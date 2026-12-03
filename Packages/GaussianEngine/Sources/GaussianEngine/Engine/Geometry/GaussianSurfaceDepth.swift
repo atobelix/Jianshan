@@ -89,7 +89,7 @@ public enum GaussianSurfaceDepth {
             MLXArray([parameters.nearPlane]), maxExtent, MLXArray([Float(parameters.profile.rawValue)])])
         let s = parameters.stride
         let (ws, hs) = (camera.width / s, camera.height / s)
-        let coop = parameters.cooperative ?? (s > 1)
+        let coop = GPUCapability.supportsApple7GPU && (parameters.cooperative ?? (s > 1))
         let out = (coop ? depthCoopKernel : depthKernel)(
             [frames, extents, cache.depths, cache.opacities, cache.means2d, cache.conics,
              cache.bin.flattenIds, cache.bin.tileOffsets,

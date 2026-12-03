@@ -40,20 +40,20 @@ enum ModelStudioExporter {
             try FileManager.default.copyItem(at: srcURL, to: outURL)
             return (outURL, filename)
         case .las:
-            guard let mesh = try await loadBestMesh(project: project, loadedMesh: loadedMesh, container: container) else {
+            guard let mesh = try await loadBestMesh(project: project, calibration: calibration, loadedMesh: loadedMesh, container: container) else {
                 throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到可导出的点云或模型文件。"])
             }
             let res = try container.exporters.exportLAS12(points: mesh.vertices, colors: mesh.vertexColors, to: outURL)
             return (res.url, filename)
         case .dxf:
-            guard let mesh = try await loadBestMesh(project: project, loadedMesh: loadedMesh, container: container) else {
+            guard let mesh = try await loadBestMesh(project: project, calibration: calibration, loadedMesh: loadedMesh, container: container) else {
                 throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到可提取等高线的三维网格。"])
             }
-            let elevAxis = project.calibratedModelRelativePath != nil ? 2 : 1
+            let elevAxis = calibration.transform != nil ? 2 : 1
             let url = try container.exporters.exportDXFContours(from: mesh, interval: Double(contourInterval), elevationAxis: elevAxis, to: outURL)
             return (url, filename)
         case .obj:
-            guard let mesh = try await loadBestMesh(project: project, loadedMesh: loadedMesh, container: container) else {
+            guard let mesh = try await loadBestMesh(project: project, calibration: calibration, loadedMesh: loadedMesh, container: container) else {
                 throw NSError(domain: "Jianshan.Export", code: 404, userInfo: [NSLocalizedDescriptionKey: "未找到可导出的三维网格。"])
             }
             let url = try container.exporters.exportOBJ(mesh: mesh, to: outURL)
@@ -89,14 +89,16 @@ enum ModelStudioExporter {
 
     static func loadBestMesh(
         project: TerrainProject,
+        calibration: CalibrationRecord,
         loadedMesh: TerrainMesh?,
         container: DIContainer
     ) async throws -> TerrainMesh? {
-        let bundle = await container.projectStore.projectBundleURL(for: project)
-        if let calRel = project.calibratedModelRelativePath {
-            let url = bundle.appendingPathComponent(calRel)
-            if FileManager.default.fileExists(atPath: url.path) { return try container.meshIO.readPLY(from: url) }
+        guard let raw = try await loadCurrentRawMesh(project: project, loadedMesh: loadedMesh, container: container) else {
+            return nil
         }
-        return try await loadCurrentRawMesh(project: project, loadedMesh: loadedMesh, container: container)
+        if let transform = calibration.transform {
+            return raw.applying(transform)
+        }
+        return raw
     }
 }

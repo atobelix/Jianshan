@@ -165,5 +165,5 @@ public protocol OfflineGeometryPreprocessor: Actor {
         landmarks: [SIMD3<Float>],
         outputSeedPLY: URL,
         progress: @Sendable (Double, String) -> Void
-    ) async throws -> Int
+    ) async throws -> (pointCount: Int, depthViews: [Int: CostVolumeMVS.DepthView])
 }

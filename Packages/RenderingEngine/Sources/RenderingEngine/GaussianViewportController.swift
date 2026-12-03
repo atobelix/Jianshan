@@ -6,9 +6,10 @@ import MetalSplatter
 import SplatIO
 
 /// Real-time 3D Gaussian Splatting viewport controller powered by MetalSplatter (MIT).
-/// Uses non-sRGB `.bgra8Unorm` so compositing matches training sRGB space (see Vendor/MetalSplatter/VENDORED.md),
-/// enables `.movement` stochastic transparency + SteadySplats temporal accumulation, and pauses the MTKView
-/// once `lastRenderWasFinal` is reached to avoid idle GPU/battery drain.
+/// - Shares the exact `OrbitCameraController` & `meshCenterOffset` with `TerrainSceneController`
+///   so switching between 3DGS and Mesh preserves viewpoint, zoom, and raycast measurements.
+/// - Restores exported 3DGS PLY/SPZ files (turned 180° about Z per standard 3DGS convention)
+///   back into canonical ARKit Y-up world coordinates so 3DGS and GOF-TSDF Mesh align 1:1.
 @MainActor
 public final class GaussianViewportController: NSObject, MTKViewDelegate {
 
@@ -18,22 +19,49 @@ public final class GaussianViewportController: NSObject, MTKViewDelegate {
 
     private let device: MTLDevice?
     private let commandQueue: MTLCommandQueue?
+    private let orbitCamera: OrbitCameraController
+    private let centerOffsetProvider: () -> SIMD3<Float>
+    private let onBoundsReady: ((SIMD3<Float>, Float) -> Void)?
+    private let onViewportSizeChanged: ((CGSize) -> Void)?
+
     private var renderer: SplatRenderer?
     private weak var mtkView: MTKView?
-
     private var drawableSize: CGSize = CGSize(width: 1, height: 1)
-    private var cameraYaw: Float = 0.0
-    private var cameraPitch: Float = 0.25
-    private var cameraDistance: Float = 2.4
-    private var cameraTarget: SIMD3<Float> = .zero
     private var needsRedraw: Bool = true
     private var loadTask: Task<Void, Never>?
 
-    public override init() {
+    public init(
+        orbitCamera: OrbitCameraController = OrbitCameraController(),
+        centerOffsetProvider: @escaping () -> SIMD3<Float> = { .zero },
+        onBoundsReady: ((SIMD3<Float>, Float) -> Void)? = nil,
+        onViewportSizeChanged: ((CGSize) -> Void)? = nil
+    ) {
         let dev = MTLCreateSystemDefaultDevice()
         self.device = dev
         self.commandQueue = dev?.makeCommandQueue()
+        self.orbitCamera = orbitCamera
+        self.centerOffsetProvider = centerOffsetProvider
+        self.onBoundsReady = onBoundsReady
+        self.onViewportSizeChanged = onViewportSizeChanged
         super.init()
+        // Initialize SplatRenderer eagerly so `loadSplat(at:)` succeeds even before `attach(to:)`.
+        if let dev {
+            do {
+                let r = try SplatRenderer(
+                    device: dev,
+                    colorFormat: .bgra8Unorm,
+                    depthFormat: .depth32Float,
+                    sampleCount: 1,
+                    maxViewCount: 1,
+                    maxSimultaneousRenders: 3
+                )
+                r.transparencyMode = .movement
+                r.stochasticTemporalAccumulation = true
+                self.renderer = r
+            } catch {
+                self.loadError = error.localizedDescription
+            }
+        }
     }
 
     public func attach(to view: MTKView) {
@@ -50,24 +78,10 @@ public final class GaussianViewportController: NSObject, MTKViewDelegate {
         view.enableSetNeedsDisplay = false
         view.delegate = self
 
-        if renderer == nil {
-            do {
-                let r = try SplatRenderer(
-                    device: device,
-                    colorFormat: .bgra8Unorm,
-                    depthFormat: .depth32Float,
-                    sampleCount: 1,
-                    maxViewCount: 1,
-                    maxSimultaneousRenders: 3
-                )
-                r.transparencyMode = .movement
-                r.stochasticTemporalAccumulation = true
-                self.renderer = r
-            } catch {
-                self.loadError = error.localizedDescription
-            }
-        }
         drawableSize = view.drawableSize
+        if view.bounds.width > 1, view.bounds.height > 1 {
+            onViewportSizeChanged?(view.bounds.size)
+        }
         wakeRenderer()
     }
 
@@ -84,30 +98,29 @@ public final class GaussianViewportController: NSObject, MTKViewDelegate {
 
         loadTask = Task { [weak self] in
             do {
-                let points: [SplatPoint] = try await Task.detached(priority: .userInitiated) {
+                let alignedPoints: [SplatPoint] = try await Task.detached(priority: .userInitiated) {
                     let reader = try AutodetectSceneReader(url)
-                    return try await reader.readAll()
+                    let raw = try await reader.readAll()
+                    return Self.unturnAboutZToYUp(raw)
                 }.value
                 try Task.checkCancellation()
 
                 var minP = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
                 var maxP = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
-                for p in points {
-                    let v = SIMD3<Float>(p.position.x, p.position.y, p.position.z)
-                    minP = simd_min(minP, v)
-                    maxP = simd_max(maxP, v)
+                for p in alignedPoints {
+                    minP = simd_min(minP, p.position)
+                    maxP = simd_max(maxP, p.position)
                 }
-                let center = points.isEmpty ? .zero : (minP + maxP) * 0.5
-                let radius = points.isEmpty ? 1.0 : max(0.3, simd_length(maxP - minP) * 0.5)
+                let center = alignedPoints.isEmpty ? .zero : (minP + maxP) * 0.5
+                let radius = alignedPoints.isEmpty ? 1.0 : max(0.25, simd_length(maxP - minP) * 0.5)
 
-                let chunk = try SplatChunk(device: device, from: points)
+                let chunk = try SplatChunk(device: device, from: alignedPoints)
                 await renderer.removeAllChunks()
                 await renderer.addChunk(chunk, sortByLocality: true, enabled: true)
 
                 guard let self, !Task.isCancelled else { return }
-                self.cameraTarget = center
-                self.cameraDistance = max(0.8, radius * 2.2)
-                self.splatCount = points.count
+                self.onBoundsReady?(center, radius)
+                self.splatCount = alignedPoints.count
                 self.hasLoadedSplat = true
                 self.wakeRenderer()
             } catch is CancellationError {
@@ -119,36 +132,7 @@ public final class GaussianViewportController: NSObject, MTKViewDelegate {
         }
     }
 
-    // MARK: - Orbit Camera Controls
-
-    public func orbit(deltaX: Float, deltaY: Float) {
-        cameraYaw -= deltaX * 0.008
-        cameraPitch = max(-1.45, min(1.45, cameraPitch + deltaY * 0.008))
-        wakeRenderer()
-    }
-
-    public func pan(deltaX: Float, deltaY: Float) {
-        let scale = cameraDistance * 0.0018
-        let right = SIMD3<Float>(cos(cameraYaw), 0, -sin(cameraYaw))
-        let up = SIMD3<Float>(0, 1, 0)
-        cameraTarget -= right * (deltaX * scale)
-        cameraTarget += up * (deltaY * scale)
-        wakeRenderer()
-    }
-
-    public func zoom(scaleFactor: Float) {
-        guard scaleFactor.isFinite, scaleFactor > 0.01 else { return }
-        cameraDistance = max(0.25, min(40.0, cameraDistance / scaleFactor))
-        wakeRenderer()
-    }
-
-    public func resetCamera() {
-        cameraYaw = 0.0
-        cameraPitch = 0.25
-        wakeRenderer()
-    }
-
-    private func wakeRenderer() {
+    public func wakeRenderer() {
         needsRedraw = true
         mtkView?.isPaused = false
     }
@@ -157,6 +141,9 @@ public final class GaussianViewportController: NSObject, MTKViewDelegate {
 
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
         drawableSize = size
+        if view.bounds.width > 1, view.bounds.height > 1 {
+            onViewportSizeChanged?(view.bounds.size)
+        }
         wakeRenderer()
     }
 
@@ -172,13 +159,18 @@ public final class GaussianViewportController: NSObject, MTKViewDelegate {
         }
 
         let aspect = max(Float(drawableSize.width / drawableSize.height), 0.2)
-        let proj = perspectiveProjection(fovYRadians: 55.0 * .pi / 180.0, aspect: aspect, near: 0.05, far: 120.0)
-        let eye = cameraTarget + SIMD3<Float>(
-            cameraDistance * cos(cameraPitch) * sin(cameraYaw),
-            cameraDistance * sin(cameraPitch),
-            cameraDistance * cos(cameraPitch) * cos(cameraYaw)
+        let clip = orbitCamera.dynamicClipPlanes
+        let proj = perspectiveProjection(
+            fovYRadians: orbitCamera.fovYRadians,
+            aspect: aspect,
+            near: clip.near,
+            far: clip.far
         )
-        let viewMat = lookAt(eye: eye, target: cameraTarget, up: SIMD3<Float>(0, 1, 0))
+        let offset = centerOffsetProvider()
+        var centerShift = matrix_identity_float4x4
+        centerShift.columns.3 = SIMD4<Float>(-offset.x, -offset.y, -offset.z, 1.0)
+        let viewMat = orbitCamera.inverseSceneTransformMatrix * centerShift
+
         let viewport = MTLViewport(
             originX: 0, originY: 0,
             width: Double(drawableSize.width), height: Double(drawableSize.height),
@@ -215,6 +207,38 @@ public final class GaussianViewportController: NSObject, MTKViewDelegate {
         }
     }
 
+    /// Reverses the standard 180° Z-axis turn applied during 3DGS PLY/SPZ export (`yUpWorld: true`)
+    /// so rendered Gaussians align 1:1 with the ARKit Y-up world coordinates of `raw_mesh.obj`.
+    public nonisolated static func unturnAboutZToYUp(_ points: [SplatPoint]) -> [SplatPoint] {
+        let halfTurnZ = simd_quatf(ix: 0, iy: 0, iz: 1, r: 0)
+        return points.map { pt in
+            let pos = SIMD3<Float>(-pt.position.x, -pt.position.y, pt.position.z)
+            let rot = simd_normalize(halfTurnZ * pt.rotation)
+            let color: SplatPoint.Color
+            if case let .sphericalHarmonicFloat(coeffs) = pt.color, coeffs.count > 1 {
+                var turnedCoeffs = coeffs
+                for idx in 1..<coeffs.count {
+                    let c = idx - 1
+                    let l = Int(Double(c + 1).squareRoot())
+                    let m = c + 1 - l * l - l
+                    if m % 2 != 0 {
+                        turnedCoeffs[idx] = -coeffs[idx]
+                    }
+                }
+                color = .sphericalHarmonicFloat(turnedCoeffs)
+            } else {
+                color = pt.color
+            }
+            return SplatPoint(
+                position: pos,
+                color: color,
+                opacity: pt.opacity,
+                scale: pt.scale,
+                rotation: rot
+            )
+        }
+    }
+
     private func perspectiveProjection(fovYRadians: Float, aspect: Float, near: Float, far: Float) -> simd_float4x4 {
         let ys = 1.0 / tanf(fovYRadians * 0.5)
         let xs = ys / aspect
@@ -224,18 +248,6 @@ public final class GaussianViewportController: NSObject, MTKViewDelegate {
             SIMD4<Float>(0, ys, 0, 0),
             SIMD4<Float>(0, 0, zs, -1),
             SIMD4<Float>(0, 0, near * zs, 0)
-        )
-    }
-
-    private func lookAt(eye: SIMD3<Float>, target: SIMD3<Float>, up: SIMD3<Float>) -> simd_float4x4 {
-        let z = simd_normalize(eye - target)
-        let x = simd_normalize(simd_cross(up, z))
-        let y = simd_cross(z, x)
-        return simd_float4x4(
-            SIMD4<Float>(x.x, y.x, z.x, 0),
-            SIMD4<Float>(x.y, y.y, z.y, 0),
-            SIMD4<Float>(x.z, y.z, z.z, 0),
-            SIMD4<Float>(-simd_dot(x, eye), -simd_dot(y, eye), -simd_dot(z, eye), 1)
         )
     }
 }

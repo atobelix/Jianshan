@@ -23,13 +23,25 @@ public struct ModelStudioView: View {
     public var body: some View {
         ZStack {
             if viewModel.renderMode == .realColor && viewModel.hasGaussianSplat && !viewModel.isReconstructing {
-                GaussianCanvasView(controller: viewModel.gaussianController)
-                    .ignoresSafeArea()
-            } else {
-                TerrainCanvasView(controller: viewModel.sceneController) { point in
-                    viewModel.handleCanvasTap(at: point)
+                GaussianCanvasView(
+                    controller: viewModel.gaussianController,
+                    sceneController: viewModel.sceneController
+                ) { point, size in
+                    viewModel.handleCanvasTap(at: point, viewportSize: size)
                 }
                 .ignoresSafeArea()
+            } else {
+                TerrainCanvasView(controller: viewModel.sceneController) { point, size in
+                    viewModel.handleCanvasTap(at: point, viewportSize: size)
+                }
+                .ignoresSafeArea()
+            }
+
+            // Unified 2D-projected measurement & GCP overlay (works identically over 3DGS and Mesh)
+            if !viewModel.isReconstructing {
+                measurementOverlay
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
             }
 
             // Screen-center precision crosshair when measuring (Review Item H: zero finger occlusion)
@@ -58,7 +70,8 @@ public struct ModelStudioView: View {
                     Button {
                         viewModel.captureCrosshairPoint()
                     } label: {
-                        Label(viewModel.measureStartPoint == nil ? "瞄准并定起点" : "瞄准并定终点", systemImage: "scope")
+                        let waitingForEnd = viewModel.measureStartPoint != nil && viewModel.measureEndPoint == nil
+                        Label(waitingForEnd ? "瞄准并定终点" : "瞄准并定起点", systemImage: "scope")
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 18)
                             .padding(.vertical, 10)
@@ -164,6 +177,42 @@ public struct ModelStudioView: View {
         }
     }
 
+    private var measurementOverlay: some View {
+        let _ = viewModel.cameraRevision
+        return Canvas { ctx, size in
+            let scene = viewModel.sceneController
+            func drawPin(_ pt: CGPoint, fill: Color, radius: CGFloat = 6) {
+                let rect = CGRect(x: pt.x - radius, y: pt.y - radius, width: radius * 2, height: radius * 2)
+                ctx.fill(Path(ellipseIn: rect), with: .color(fill))
+                ctx.stroke(Path(ellipseIn: rect), with: .color(.white), lineWidth: 2)
+            }
+            if let start = viewModel.measureStartPoint,
+               let pA = scene.projectLocalPointToScreen(start, in: size) {
+                if let end = viewModel.measureEndPoint,
+                   let pB = scene.projectLocalPointToScreen(end, in: size) {
+                    var line = Path()
+                    line.move(to: pA)
+                    line.addLine(to: pB)
+                    ctx.stroke(line, with: .color(.teal), style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                    drawPin(pB, fill: .teal)
+                }
+                drawPin(pA, fill: .teal)
+            }
+            for pt in viewModel.scaleBarPoints {
+                if let sp = scene.projectLocalPointToScreen(pt, in: size) {
+                    drawPin(sp, fill: .orange)
+                }
+            }
+            if viewModel.hasGaussianSplat && viewModel.renderMode == .realColor {
+                for gcp in viewModel.calibration.controlPoints {
+                    if let sp = scene.projectLocalPointToScreen(gcp.localPosition, in: size) {
+                        drawPin(sp, fill: gcp.isOutlier ? .red : .teal, radius: 5)
+                    }
+                }
+            }
+        }
+    }
+
     private func formattedDistance(_ meters: Double, uncertainty: Double?) -> String {
         if meters < 1.0 {
             if let u = uncertainty, u > 0.001 {
@@ -245,7 +294,8 @@ public struct ModelStudioView: View {
             let promptText: String = {
                 switch viewModel.interactionMode {
                 case .measureDistance:
-                    return viewModel.measureStartPoint == nil ? "点击起点测量 3D 距离" : "点击终点完成测距"
+                    let waitingForEnd = viewModel.measureStartPoint != nil && viewModel.measureEndPoint == nil
+                    return waitingForEnd ? "点击终点完成测距" : "点击起点测量 3D 距离"
                 case .pickGCP:
                     return "点击模型表面放置控制点"
                 case .scaleBar:
